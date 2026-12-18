@@ -1,0 +1,16 @@
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+.env.*
+*.log
+*.bak
+*.b64
+*.before-*
+.before*
+last_drive.csv
+last_drive.npz
+.vscode/
+.idea/
