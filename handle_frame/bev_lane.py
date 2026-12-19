@@ -19,6 +19,7 @@ class LaneNavigator:
         self.features.reset()
         self.state = 'FOLLOW_LANE'
         self.driving = False
+        self._capture = None
         self.searching = False
         self._exit_dash = None
         self.elapsed = self.timer = 0.
@@ -48,6 +49,7 @@ class LaneNavigator:
         self._candidate = None
         self._candidate_votes = 0
         self._exit_stable_sec = 0.
+        self.turn_from_search=False
         self._heading_excursion = 0.
         self._return_frames = 0
         self.last_debug = {}
@@ -150,18 +152,27 @@ class LaneNavigator:
                    target_pending=False,target_held=False)
         # A broken centre stripe may disappear for a frame during rotation.
         turning = self.state in ('TURN_LEFT','TURN_RIGHT')
-        if (turning and self.timer >= .36 and self.corner_rotated
+        # During a pivot the centre moves rapidly across the camera.
+        # Count the same stripe even if the supporting edge changes sides.
+        sign=1 if self.state=='TURN_RIGHT' else -1
+        late=self.timer>=(.55 if self.turn_from_search else cfg.TURN_PIVOT_MAX_SEC)
+        if (turning and self.timer>=.36 and (self.corner_rotated or late)
                 and source[0] in ('DASH','DASH_EDGE')
                 and dbg.get('path_available',dbg.get('measured'))
                 and not dbg.get('junction') and not dbg.get('curve_visible')
-                and np.isfinite(raw).all() and abs(error)<.60 and abs(raw[1])<.45):
-            last = self._exit_dash
-            self._exit_dash = (self.elapsed,raw.copy())
-            dbg['exit_candidate'] = True
-            if (last and 0 < self.elapsed-last[0] <= .15
-                    and abs(error-last[1][0]) < .14 and abs(raw[1]-last[1][1]) < .18):
-                dbg['exit_dash_confirmed']=dbg['target_switch']=True
-                self._accepted_path=self._path=None
+                and np.isfinite(raw).all() and abs(error)<.80 and abs(raw[1])<.45):
+            last=self._exit_dash
+            votes=1
+            if last and 0 < self.elapsed-last[0] <= .15 and abs(raw[1]-last[1][1])<.18:
+                travel=sign*(last[1][0]-error)
+                if .025<travel<.25:
+                    votes=last[2]+1
+                if ((self.corner_rotated and abs(error)<.60 and abs(last[1][0])<.60
+                     and abs(travel)<.14) or (late and votes>=3 and abs(error)<.32)):
+                    dbg['exit_dash_confirmed']=dbg['target_switch']=True
+                    self._accepted_path=self._path=None
+            self._exit_dash=(self.elapsed,raw.copy(),votes)
+            dbg['exit_candidate']=True
         elif not turning or dbg.get('path_available') or dbg.get('junction'):
             self._exit_dash=None
         if not dbg.get('path_available',dbg.get('measured')) or not np.isfinite(raw).all():
@@ -204,6 +215,41 @@ class LaneNavigator:
         dbg.update(heading=float(raw[1]),curvature=float(raw[2]),filtered_error=float(raw[0]))
         return float(raw[0])
 
+    def _capture_exit(self,error,dbg,valid):
+        # Shared camera/FSM decision. Missing frames never count as observations.
+        if not self.searching or self.state not in ('ALIGN_EXIT','RECOVER_EXIT','FOLLOW_LANE','APPROACH_SIGN'):
+            self._capture=None
+            return False
+        source=dbg.get('source')
+        side=dbg.get('observed_side')
+        heading=dbg.get('heading',0.)
+        if (dbg.get('target_pending') or dbg.get('target_held') or dbg.get('bend')
+                or dbg.get('curve_visible') or dbg.get('edge_bend_confirmed')
+                or dbg.get('side_exits') or dbg.get('block_reason')=='dark_scene'):
+            self._capture=None
+            return False
+        if not valid or source=='NONE':
+            return False
+        pair=source in ('PAIR','DASH_EDGE')
+        edge=(source=='EDGE' and side in ('LEFT','RIGHT') and self.state in ('RECOVER_EXIT','ALIGN_EXIT'))
+        far=(source=='DASH_EDGE' and self.state in ('RECOVER_EXIT','ALIGN_EXIT')
+             and .55<=abs(error)<.82 and abs(heading)<.25 and not dbg.get('junction'))
+        if not (far or (pair and abs(error)<.55 and abs(heading)<.45) or
+                (edge and abs(error)<.32 and abs(heading)<.28)):
+            self._capture=None
+            return False
+        key=('far',1 if error>0 else -1) if far else 'PAIR' if pair else side
+        last=self._capture
+        start,count=self.elapsed,1
+        if (last and key==last[0] and 0<self.elapsed-last[1]<=(.10 if pair else .15)
+                and self.elapsed-last[2]<=.30 and abs(error-last[3])<.12 and abs(heading-last[4])<.15):
+            start,count=last[2],last[5]+1
+        self._capture=(key,self.elapsed,start,error,heading,count)
+        if far:
+            dbg['far_candidate']=True
+            return count>=3
+        return count >= (2 if pair else 4)
+
     def _route(self, error, dbg, dt):
         """No perception timeout disables a run. Loss is handled by active search."""
         self._expire_signs()
@@ -219,6 +265,14 @@ class LaneNavigator:
         if not self.driving:
             self.state = 'APPROACH_SIGN' if self.pending_signs or cue else 'FOLLOW_LANE'
             return False, False
+        if self._capture_exit(error,dbg,valid):
+            self._capture=None
+            dbg['road_captured']=True
+            if self.state in ('RECOVER_EXIT','ALIGN_EXIT'):
+                self.state='ALIGN_EXIT'
+                self._align_timer=0.
+                self._exit_votes=0
+                return False,False
         if self.active_cmd is None:
             self.state = 'APPROACH_SIGN' if self.pending_signs or cue else 'FOLLOW_LANE'
             curve_depth = cfg.TURN_CURVE_ENTRY_DEPTH
@@ -279,6 +333,10 @@ class LaneNavigator:
                 self._decision_since=None
             if geometric and (self._entry_votes < 4 or dbg.get('depth',0.) < .69):
                 return False,False
+            # Collect votes during approach, wait for the painted elbow to reach the car.
+            if near_curve and not near_cross and dbg.get('depth',0.) < cfg.SIGNED_ELBOW_DEPTH:
+                dbg['entry_reason']='waiting_elbow'
+                return False,False
             if (close and self._entry_votes >= cfg.ENTRY_MIN_FRAMES and
                     self._entry_timer + 1e-9 >= cfg.JUNCTION_CONFIRM_SEC):
                 self._samples.clear()
@@ -292,6 +350,7 @@ class LaneNavigator:
                 self.active_cmd = self.active_sign['direction']
                 self.state = {'LEFT':'TURN_LEFT', 'RIGHT':'TURN_RIGHT', 'STRAIGHT':'GO_STRAIGHT'}[self.active_cmd]
                 self.timer = 0.
+                self.turn_from_search=bool(self.searching and dbg.get("junction") and self.active_cmd in ("LEFT","RIGHT"))
                 self._turn_started_at = self.elapsed
                 self._exit_dash=None
                 self._align_timer = 0.
@@ -316,7 +375,10 @@ class LaneNavigator:
         heading=abs(dbg.get('heading',0.))
         if valid and not dbg.get('target_held'):
             self._heading_excursion=max(self._heading_excursion,heading)
-        clear_exit = (valid and not dbg.get('target_pending') and not dbg.get('target_held') and not edge_confirmed and not dbg.get('junction') and not dbg.get('curve_visible')
+        # A diagonal outer stripe alone can still be the incoming road.
+        edge_ready = (dbg.get('source')!='EDGE' or self.active_cmd=='STRAIGHT'
+                      or (heading<.45 and abs(error)<.45))
+        clear_exit = (edge_ready and valid and not dbg.get('target_pending') and not dbg.get('target_held') and not edge_confirmed and not dbg.get('junction') and not dbg.get('curve_visible')
                       and abs(dbg.get('heading', 0.)) < .65 and abs(error) < .75)
         if self.state in ('TURN_LEFT', 'TURN_RIGHT', 'GO_STRAIGHT'):
             progressed=(self.active_cmd=='STRAIGHT' or self.corner_rotated or
@@ -324,7 +386,7 @@ class LaneNavigator:
             self._exit_stable_sec=self._exit_stable_sec+dt if clear_exit and progressed and self.timer>=.36 else 0.
             # Release the pivot as the outgoing boundary straightens.
             # Alignment still requires the normal centred-road confirmation.
-            returning=(self.active_cmd in ('LEFT','RIGHT') and valid and self.timer>=.36
+            returning=(edge_ready and self.active_cmd in ('LEFT','RIGHT') and valid and self.timer>=.36
                        and not any(dbg.get(k) for k in ('target_pending','target_held','junction','curve_visible'))
                        and (dbg.get('source')=='PAIR' or
                             (dbg.get('source')=='EDGE' and dbg.get('observed_side')==self.active_cmd))
@@ -369,7 +431,7 @@ class LaneNavigator:
                     self._exit_votes=0
                     return False,True
         if (self.state in ('TURN_LEFT','TURN_RIGHT','GO_STRAIGHT') and self._turn_started_at is not None and
-                self.elapsed - self._turn_started_at >= cfg.MAX_EXEC_SEC):
+                self.elapsed - self._turn_started_at >= (.95 if self.turn_from_search and not self.corner_rotated else cfg.MAX_EXEC_SEC)):
             # End a blind pivot. Reacquire with alternating sweeps, then align.
             self.state='RECOVER_EXIT'
             self._turn_started_at=None

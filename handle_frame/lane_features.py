@@ -27,6 +27,8 @@ class LaneFeatures:
         self.outer_at = None
         self.dash_streak = 0
         self.dash_target = None
+        self._local_dash = None
+        self.dash_reference = None
         self.dash_anchor = None
         self.dash_candidate = None
         self.arc_track = None
@@ -352,6 +354,13 @@ class LaneFeatures:
                 # A fragmented centre marking can corroborate a solid edge only.
                 tolerance = min(.13,.18*self.width)
                 support = any(np.max(np.abs(np.polyval(d-center,rows))) < tolerance for d in dashed)
+                # A stripe close to a recently measured edge should keep its
+                # identity even if the inferred centre crosses the image axis.
+                other=self.history.get('RIGHT' if name=='LEFT' else 'LEFT')
+                if other is not None and self.elapsed-other[1]<=cfg.EDGE_MEMORY_SEC:
+                    opposite=np.max(abs(np.polyval(fit-other[0],rows)))
+                    if opposite<.075 and not support:
+                        continue
                 cost = distance - .04*support - .03*score
                 options.append((cost,name,fit,center,score,support))
         options.sort(key=lambda item:item[0])
@@ -360,6 +369,12 @@ class LaneFeatures:
         _,name,fit,center,score,support = options[0]
         # A current, geometrically fitted edge remains usable regardless
         # of how long the opposite edge has been absent.
+        previous=self.history.get(name)
+        if previous and 0 < self.elapsed-previous[1] < .10 and not support:
+            gap=np.max(abs(np.polyval(fit-previous[0],rows)))
+            if gap<.12:
+                fit=.68*fit+.32*previous[0]
+                center=fit+(1 if name=='LEFT' else -1)*self.width_fit/2
         self.history[name] = fit,self.elapsed
         return name,center,min(.64,.62*score+.04*support),support
 
@@ -597,7 +612,67 @@ class LaneFeatures:
         strength = np.clip((min(abs(a),abs(b))-.045)/.16,0.,1.)
         return float(.55-.15*strength)
 
-    def _dash_line(self,contours):
+    @staticmethod
+    def ground_point(uv):
+        corners=np.float32(cfg.GROUND_CORNERS)
+        far,near=cfg.GROUND_DISTANCES_CM
+        if not far>near>=0 or corners.shape!=(4,2) or not cv2.isContourConvex(corners):
+            return None
+        if cv2.pointPolygonTest(corners,tuple(map(float,uv)),False)<0:
+            return None
+        r=cfg.ROAD_WIDTH_CM/2
+        transform=cv2.getPerspectiveTransform(corners,np.float32([[-r,far],[r,far],[r,near],[-r,near]]))
+        x,y=cv2.perspectiveTransform(np.float32([[uv]]),transform)[0,0]
+        return float(x),float(y+cfg.CAMERA_FORWARD_CM)
+
+    def _diagonal(self,contours):
+        # In a sideways view fit y(x), not x(y). This is a search cue only.
+        h,w=self.paint.shape
+        marks=[]
+        for c in contours:
+            x,y,b,a=cv2.boundingRect(c)
+            if y<.32*h or not .07*w<b<.29*w or a<.04*h:
+                continue
+            _,(u,v),angle=cv2.minAreaRect(c)
+            short,long=sorted((u,v))
+            if not (.025*w<short<.10*w and 1.75< long/short <5.8):
+                continue
+            m=cv2.moments(c)
+            if m['m00']<.60*short*long:
+                continue
+            angle=(angle+(90 if u>=v else 0))%180-90
+            if 9<abs(angle)<49:
+                marks.append((m['m10']/m['m00'],m['m01']/m['m00'],angle))
+        if not 2<=len(marks)<=6:
+            return None
+        marks.sort()
+        found=[]
+        for i,(x,y,a) in enumerate(marks):
+            for u,v,b in marks[i+1:]:
+                if u-x<.22*w or max(y,v)<.74*h:
+                    continue
+                slope=(v-y)/(u-x)
+                angle=np.degrees(np.arctan(slope))
+                if not 12<abs(angle)<45 or max(abs(angle-a),abs(angle-b))>10:
+                    continue
+                # Look for a continuous outer stripe roughly parallel above the dashes.
+                offsets=[]
+                for col in np.linspace(.10*w,.90*w,11).astype(int):
+                    ref=y+slope*(col-x)
+                    lo=max(0,int(ref-.57*h))
+                    hi=min(h,int(ref-.19*h))
+                    if hi<=lo:continue
+                    band=self.paint[lo:hi,col-2:col+3].sum(axis=1)>=3
+                    edges=np.flatnonzero(np.diff(np.r_[False,band,False]))
+                    runs=[ref-lo-(l+r)/2 for l,r in edges.reshape(-1,2)
+                          if .014*h<=r-l<=.095*h]
+                    if len(runs)==1:offsets.append(runs[0])
+                if len(offsets)>=7 and np.ptp(offsets)<.19*h:
+                    found.append(((round(x),round(y)),(round(u),round(v)),
+                                  'RIGHT' if slope<0 else 'LEFT'))
+        return found[0] if len(found)==1 else None
+
+    def _dash_line(self,contours,oblique=False):
         """Group distinct paint segments before the BEV crop removes distant ones."""
         h,w = self.gray.shape
         segments = []
@@ -609,14 +684,18 @@ class LaneFeatures:
             # wider boxes. Require a narrow painted stripe inside each box.
             if not (.019*w <= b <= (.083+.091*depth)*w
                     and .032*h <= a <= (.16+.22*depth)*h
-                    and (.40 if clipped else .67) <= a/b <= 3.8
+                    and (.40 if clipped else .45 if oblique else .67) <= a/b <= 3.8
                     and x > 0 and x+b < w and y > 0):
                 continue
             if b>.11*w and min(cv2.minAreaRect(c)[1]) > (.045+.074*depth)*w:
                 continue
             m = cv2.moments(c)
             if m["m00"] < .47*a*b:
-                continue
+                if not oblique or m["m00"] < .32*a*b:
+                    continue
+                short,long=sorted(cv2.minAreaRect(c)[1])
+                if short<3 or not 1.3*short<=long<=5*short or m["m00"]<.65*short*long:
+                    continue
             segments.append((m["m10"]/m["m00"],m["m01"]/m["m00"],y,y+a,b))
         if not 2 <= len(segments) <= 12:
             return None
@@ -630,7 +709,7 @@ class LaneFeatures:
                 if ys[j]-ys[i] < .26 or ys[j] < .16:
                     continue
                 slope = (xs[j]-xs[i])/(ys[j]-ys[i])
-                if abs(slope) > .55:
+                if abs(slope) > (.98 if oblique else .55):
                     continue
                 ids = tuple(np.flatnonzero(abs(xs-xs[i]-slope*(ys-ys[i])) < .036))
                 # A broken reflection alongside the lowest dash can land on
@@ -642,6 +721,13 @@ class LaneFeatures:
                         runs.append([])
                     runs[-1].append(b)
                 for run in runs:
+                    if oblique:
+                        # Require near, mid and far evidence on the same fitted stripe.
+                        rows=pixels[run,1]/h
+                        if (len(run)<3 or abs(slope)<.35 or rows[0]>.47
+                                or rows[-1]<.67 or not np.any((rows[1:-1]>.39)&(rows[1:-1]<.80))
+                                or rows[-1]-rows[0]<.30):
+                            continue
                     if len(run)<2 or ys[run[-1]]-ys[run[0]]<.26:
                         continue
                     if len(run)==2 and (len(runs)>1 or ys[run[-1]]<.20):
@@ -767,6 +853,30 @@ class LaneFeatures:
     def _recent_outer(self):
         return (self.outer_at is not None and
                 self.elapsed-self.outer_at <= getattr(cfg,"BEV_DASH_ONLY_SEC",1.))
+
+    def _follow_segment(self,contours):
+        """Slide a window along the last confirmed centre, using fresh paint only."""
+        if self.dash_reference is None:
+            return None
+        stamp,fit=self.dash_reference
+        if not 0 < self.elapsed-stamp <= .24:
+            return None
+        h,w=self.gray.shape
+        hits=[]
+        for c in contours:
+            x,y,b,a=cv2.boundingRect(c)
+            if not (.025*w<=b<=.13*w and .06*h<=a<=.31*h and
+                    1.05<=a/b<=3.6 and y>.32*h and y+a<h-1 and 0<x<w-b):
+                continue
+            m=cv2.moments(c)
+            if m['m00']<.60*a*b:
+                continue
+            point=np.float32([[m['m10']/m['m00'],m['m01']/m['m00']]])
+            u,v=cv2.perspectiveTransform(point[None],self.matrix)[0,0]/(w-1,h-1)
+            delta=u-np.polyval(fit,v)
+            if .15<v<1.1 and abs(delta)<.085:
+                hits.append((fit+[0.,0.,delta],point,None,None,{}))
+        return hits[0] if len(hits)==1 else None
 
     def _dash_match(self,candidates,contours):
         line = self._dash_line(contours)
@@ -1113,7 +1223,33 @@ class LaneFeatures:
                 if far_pair:self._learn(self._near_fit(pl),self._near_fit(pr))
                 else:self._learn(pl,pr)
         match=entrance or self._dash_match(candidates,contours)
+        if (match is None and not pair and not far_pair and arc is None
+                and not junction and not hint and self.state in ('FOLLOW_LANE','ALIGN_EXIT','RECOVER_EXIT')):
+            chain=self._dash_line(contours,oblique=True)
+            if chain is not None:
+                match=(*chain,None,None,{})
+        previous_local=getattr(self,'_local_dash',None)
+        self._local_dash=None
+        # At the exit, glare may leave only local contrast on the centre stripe.
+        if (match is None and arc is None and not (pair or far_pair or hint or junction)
+                and self.adaptive is not None and self.state in
+                ('TURN_LEFT','TURN_RIGHT','RECOVER_EXIT','ALIGN_EXIT')):
+            local=cv2.findContours(self.adaptive,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[0]
+            chain=self._dash_line(local)
+            if chain is not None:
+                fit,points=chain
+                if len(points)>=3 or (points[-1,1]>.62*h and points[0,1]<.72*h):
+                    self._local_dash=(self.elapsed,fit)
+                    if (previous_local and 0 < self.elapsed-previous_local[0] <= .12
+                            and max(abs(np.polyval(fit-previous_local[1],[.50,.80])))<.16):
+                        match=(fit,points,None,None,{})
         close_arc=arc is not None and foot[1]/h>=getattr(cfg,"CURVE_ENTRY_DEPTH",.54)
+        if close_arc or junction or self.state in ('TURN_LEFT','TURN_RIGHT','RECOVER_EXIT'):
+            self.dash_reference=None
+        elif match is not None and len(match[1])>=2:
+            self.dash_reference=self.elapsed,match[0].copy()
+        elif match is None and not (pair or far_pair or arc):
+            match=self._follow_segment(contours)
         if close_arc:
             confidence=.60
             pair=far_pair=None
@@ -1247,7 +1383,13 @@ class LaneFeatures:
         if valid and center is not None and not partial:
             offset_cm = float((target-.5)*getattr(cfg,"ROAD_WIDTH_CM",30.)
                               / max(.1,np.polyval(rf-lf,preview_row)))
-        debug = dict(l_near=left_px, r_near=right_px,offset_cm_est=offset_cm,stop_reason=self.stop_reason,
+        ground=None
+        if (valid and preview is not None and not far_pair and cfg.GROUND_CORNERS is not None
+                and cfg.GROUND_DISTANCES_CM is not None):
+            # Reproject the BEV target to the ground, origin at the drive axle.
+            uv=cv2.perspectiveTransform(np.float32([[preview]])*(np.float32([w-1,h-1])),self.inverse)[0,0]/(w-1,h-1)
+            ground=self.ground_point(uv)
+        debug = dict(ground_cm=ground,l_near=left_px, r_near=right_px,offset_cm_est=offset_cm,stop_reason=self.stop_reason,
                      single_ready=single_ready,single_frames=single_frames,
                      exit_single=single_exit,exit_edge_pending=exit_pending,
                      depth=depth,exit_votes=self.exit_votes,entry_votes=self.entry_votes,
@@ -1283,6 +1425,11 @@ class LaneFeatures:
                          "DASH" if on_dash else
                          "PAIR" if pair or far_pair else
                          "EDGE" if observed and center is not None else "NONE")
+        diagonal=self._diagonal(contours) if not valid and not junction and self.paint is not None else None
+        if diagonal:
+            debug['diagonal']=diagonal[2]
+            if draw_overlay:
+                cv2.line(frame_bgr,diagonal[0],diagonal[1],(255,200,0),2)
         debug["path_available"]=bool(valid)
         self.last_debug = debug
         if draw_overlay:
@@ -1352,6 +1499,8 @@ class LaneFeatures:
                 label = self.state
             elif stripe and not valid:
                 label = "EDGE 90 "+stripe[0]+" / NO CENTER"
+            if diagonal:
+                label='DIAGONAL '+diagonal[2]
             line = f"BEV {confidence:.2f} {label}"
             if offset_cm is not None:
                 line += f" ~{offset_cm:+.1f}cm"

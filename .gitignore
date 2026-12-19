@@ -14,3 +14,5 @@ last_drive.csv
 last_drive.npz
 .vscode/
 .idea/
+
+/runs/

@@ -82,7 +82,7 @@ class SignDetector:
     def _refresh_shapes(self):
         self._shapes = {k: self._normalize(v) for k, v in self.templates.items()}
 
-    def _arrow(self, crop, clipped):
+    def _arrow(self, crop, clipped, repair=False):
         # A missing blue margin changes the sign's centre. Locate the white
         # component before normalizing, without filling in any hidden pixels.
         hsv = cv2.cvtColor(cv2.resize(crop, (64, 64)), cv2.COLOR_BGR2HSV)
@@ -100,6 +100,8 @@ class SignDetector:
         if any(clipped) and min(crop.shape[:2])>=64:
             # Exclude narrow white print borders before choosing the largest blob.
             mask=cv2.morphologyEx(mask,cv2.MORPH_OPEN,np.ones((3,3),np.uint8))
+        if repair:
+            mask=cv2.morphologyEx(mask,cv2.MORPH_CLOSE,np.ones((3,3),np.uint8))
         n, labels, stats, _ = cv2.connectedComponentsWithStats(mask)
         if n < 2:
             return None
@@ -274,6 +276,8 @@ class SignDetector:
                 continue
             clipped = (x == 0, y == 0, x+bw == w, y+bh == len(roi_top))
             arrow = self._arrow(roi_top[y:y+bh, x:x+bw], clipped)
+            if arrow is None and not any(clipped) and min(bw,bh)>=24:
+                arrow=self._arrow(roi_top[y:y+bh,x:x+bw],clipped,repair=True)
             if arrow is None:
                 self.last_reason = "INCOMPLETE"
                 continue

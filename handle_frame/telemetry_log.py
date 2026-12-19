@@ -77,7 +77,7 @@ class PreviewLog:
 _files = ThreadPoolExecutor(max_workers=1, thread_name_prefix="drive-csv")
 
 
-def _write_drive(path, rows, seconds, reason, frames=()):
+def _write_drive(path, rows, seconds, reason, frames=(), settings=None):
     tmp = path.with_suffix(".csv.tmp")
     try:
         with tmp.open("w", encoding="utf8", newline="") as fp:
@@ -96,11 +96,33 @@ def _write_drive(path, rows, seconds, reason, frames=()):
         tmp.replace(path)
         if frames:
             import numpy as np
-            np.savez_compressed(path.with_suffix('.npz'),seconds=[t for t,_ in frames],
+            image_tmp=path.with_suffix('.tmp.npz')
+            np.savez_compressed(image_tmp,seconds=[t for t,_ in frames],
                                 frames=np.stack([f for _,f in frames]))
+            image_tmp.replace(path.with_suffix('.npz'))
+        if settings is not None:
+            from drive_metrics import archive
+            archive(path.parent, path, bool(frames), settings)
     except OSError as exc:
         print("[Drive log]", exc)
 
 
-def save_drive(path, rows, seconds, reason, frames=()):
-    return _files.submit(_write_drive, path, rows, seconds, reason, frames)
+def save_drive(path, rows, seconds, reason, frames=(), settings=None):
+    return _files.submit(_write_drive, path, rows, seconds, reason, frames, settings)
+
+
+def save_pulse(root, side, selected, samples, elapsed):
+    def write():
+        try:
+            from drive_metrics import new_run, summarize
+            folder=new_run(root, 'wheel_'+side, dict(side=side,pwm_limit=selected,
+                           elapsed_including_stop=round(elapsed,4)))
+            path=folder/'pulse.csv'
+            with path.open('w',newline='') as fp:
+                out=csv.writer(fp)
+                out.writerow(('seconds','command','feedback_seq','duty_left','duty_right','status'))
+                out.writerows(samples)
+            summarize(path)
+        except Exception as exc:
+            print('[Wheel log]',exc)
+    return _files.submit(write)

@@ -166,3 +166,21 @@ OUTPUT_PWM_FALL_PER_SEC = 400.
 OUTPUT_TURN_SLEW_PER_SEC = 600.
 TRACK_DROPOUT_GRACE_SEC = .12
 RECOVERY_SIGN_MAX_AGE_SEC = 2.0
+
+# Chassis and approximate wheel-command correction, not measured RPM.
+WHEEL_TRACK_CM = 12.0
+CAMERA_FORWARD_CM = 5.0
+MOTOR_TRIM_LEFT = .95
+MOTOR_TRIM_RIGHT = 1.0
+# Optional ground calibration: normalized image points TL, TR, BR, BL
+# at the two road edges and far/near distances from the camera plumb line.
+GROUND_CORNERS = None
+GROUND_DISTANCES_CM = None
+
+# Short-lived observations only; no prediction refreshes a measurement.
+ARC_MEMORY_SEC = .32
+EXIT_SETTLE_SEC = .45
+EXIT_BRIDGE_SEC = .20
+EDGE_MEMORY_SEC = .20
+
+SIGNED_ELBOW_DEPTH = .73  # fraction of image height, signed painted bend only
