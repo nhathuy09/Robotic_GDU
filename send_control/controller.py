@@ -4,143 +4,15 @@ from functools import reduce
 from operator import xor
 from typing import NamedTuple
 
-import numpy as np
 import serial
 
 from config import (
-    APPROACH_SPEED,
-    BASE_SPEED,
-    DE_FILTER_ALPHA,
     ESP32_MAX_PWM,
-    MAX_DT,
-    MAX_WHEEL_SPEED,
-    MIN_DT,
-    MIN_SPEED,
-    PWM_MIN_MOVE,
-    REF_DT,
     SERIAL_BOOT_DELAY_SEC,
     SERIAL_FEEDBACK_TIMEOUT,
     MOTOR_FRAME_TIMEOUT,
     SERIAL_STOP_REPEAT,
-    WHEEL_STOP_EPS,
 )
-
-
-def speed_to_pwm(wheel_speed: float) -> int:
-    """Quy đổi vận tốc bánh xe [-MAX_WHEEL_SPEED, MAX_WHEEL_SPEED] sang PWM [-255, 255]."""
-    if abs(wheel_speed) < WHEEL_STOP_EPS:
-        return 0
-
-    norm = float(np.clip(abs(wheel_speed) / MAX_WHEEL_SPEED, 0.0, 1.0))
-    pwm_mag = PWM_MIN_MOVE + norm * (ESP32_MAX_PWM - PWM_MIN_MOVE)
-    pwm_val = int(round(min(ESP32_MAX_PWM, pwm_mag)))
-    return pwm_val if wheel_speed > 0 else -pwm_val
-
-
-class TakagiSugenoController:
-    # Tâm 5 tập mờ tam giác (NB, NS, ZE, PS, PB)
-    E_CENTERS = np.array([-0.75, -0.32, 0.0, 0.32, 0.75], dtype=np.float32)
-    DE_CENTERS = np.array([-0.60, -0.25, 0.0, 0.25, 0.60], dtype=np.float32)
-
-    # Bảng luật mờ 5x5 (hàng: e từ NB->PB, cột: de từ NB->PB) -> giá trị crisp đầu ra [-1, 1]
-    RULE_TABLE = np.array(
-        [
-            [-1.00, -0.88, -0.72, -0.50, -0.25],  # e = NB (lệch trái nhiều)
-            [-0.82, -0.60, -0.38, -0.15,  0.05],  # e = NS (lệch trái ít)
-            [-0.45, -0.20,  0.00,  0.20,  0.45],  # e = ZE (giữa làn)
-            [-0.05,  0.15,  0.38,  0.60,  0.82],  # e = PS (lệch phải ít)
-            [ 0.25,  0.50,  0.72,  0.88,  1.00],  # e = PB (lệch phải nhiều)
-        ],
-        dtype=np.float32,
-    )
-
-    def __init__(self, de_alpha: float = DE_FILTER_ALPHA):
-        self.de_alpha = float(np.clip(de_alpha, 0.0, 0.99))
-        self.prev_error = 0.0
-        self.filtered_de = 0.0
-        self.initialized = False
-
-    def reset(self):
-        """Đặt lại trạng thái bộ lọc đạo hàm khi mất làn hoặc vừa chuyển trạng thái giao lộ."""
-        self.prev_error = 0.0
-        self.filtered_de = 0.0
-        self.initialized = False
-
-    @staticmethod
-    def _triangular_memberships(x: float, centers: np.ndarray) -> np.ndarray:
-        """Tính độ thuộc của giá trị x trên dãy tâm tam giác có vai bão hòa ở 2 biên."""
-        n = len(centers)
-        mu = np.zeros(n, dtype=np.float32)
-        x = float(np.clip(x, centers[0], centers[-1]))
-
-        for i in range(n):
-            if i > 0 and centers[i - 1] < x <= centers[i]:
-                mu[i] = (x - centers[i - 1]) / (centers[i] - centers[i - 1])
-            elif i < n - 1 and centers[i] <= x < centers[i + 1]:
-                mu[i] = (centers[i + 1] - x) / (centers[i + 1] - centers[i])
-            elif abs(x - centers[i]) < 1e-6:
-                mu[i] = 1.0
-        return mu
-
-    def _infer_steer(self, e: float, de: float) -> float:
-        """Suy diễn mờ TSK bằng phép nhân tích (Product) và trung bình có trọng số."""
-        mu_e = self._triangular_memberships(e, self.E_CENTERS)
-        mu_de = self._triangular_memberships(de, self.DE_CENTERS)
-
-        weights = np.outer(mu_e, mu_de)
-        weight_sum = float(weights.sum())
-        if weight_sum <= 1e-6:
-            return float(np.clip(e, -1.0, 1.0))
-
-        return float(np.sum(weights * self.RULE_TABLE) / weight_sum)
-
-    def compute_wheel_speeds(
-        self,
-        error: float,
-        dt: float,
-        state: str = "FOLLOW_LANE",
-        locked_sign: str | None = None,
-    ) -> tuple[float, float]:
-        """
-        Tính vận tốc 2 bánh (left_speed, right_speed):
-        - error > 0: mục tiêu nằm bên phải -> tăng bánh trái, giảm bánh phải để rẽ phải.
-        """
-        e = float(np.clip(error, -1.0, 1.0))
-        safe_dt = float(np.clip(dt, MIN_DT, MAX_DT))
-
-        if not self.initialized:
-            raw_de = 0.0
-            self.initialized = True
-        else:
-            raw_de = ((e - self.prev_error) / safe_dt) * REF_DT
-
-        self.prev_error = e
-        self.filtered_de = (
-            self.de_alpha * self.filtered_de + (1.0 - self.de_alpha) * raw_de
-        )
-        de = float(np.clip(self.filtered_de, -1.0, 1.0))
-
-        steer_norm = self._infer_steer(e, de)
-
-        # Điều chỉnh tốc độ tịnh tiến và độ nhạy lái theo trạng thái hành trình
-        if state != "FOLLOW_LANE":
-            # Đang thực hiện rẽ/qua giao lộ
-            v_forward = APPROACH_SPEED
-            steer_gain = APPROACH_SPEED * 1.15
-        elif locked_sign is not None:
-            # Đã thấy biển báo, giảm tốc tiếp cận giao lộ để tránh lố cua
-            v_forward = APPROACH_SPEED
-            steer_gain = APPROACH_SPEED * 0.95
-        else:
-            # Bám làn bình thường: tự giảm ga khi vào cua gắt
-            curve_factor = abs(steer_norm)
-            v_forward = BASE_SPEED - curve_factor * (BASE_SPEED - MIN_SPEED)
-            steer_gain = v_forward * 0.90
-
-        steer_delta = steer_norm * steer_gain
-        left_speed = float(np.clip(v_forward + steer_delta, -MAX_WHEEL_SPEED, MAX_WHEEL_SPEED))
-        right_speed = float(np.clip(v_forward - steer_delta, -MAX_WHEEL_SPEED, MAX_WHEEL_SPEED))
-        return left_speed, right_speed
 
 
 def packet(body: str) -> bytes:
