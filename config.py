@@ -36,3 +36,6 @@ SIGN_VOTE_MIN = 3
 COOLDOWN_SEC = 0.25
 SAME_SIGN_BLOCK_SEC = 2.0
 LOCK_TIMEOUT_SEC = 7.0
+# Chưa đọc được biển thì bò thêm đến khi cách tâm giao lộ chừng này (cm, tính từ trục sau).
+SIGN_CREEP_STOP_CM = 13.
+SIGN_CREEP_MAX_SEC = 2.5
