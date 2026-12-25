@@ -32,7 +32,9 @@ Mở [NiceGUI trên Pi](http://localhost:8080) hoặc dùng `http://<IP-của-Pi
 3. Chọn lần lượt **A xa trái → B xa phải → C gần phải → D gần trái**. Kiểm tra khung vàng và lưới 5 cm trên ảnh nhìn từ trên xuống (BEV) rồi lưu.
 4. Đặt xe ở đoạn thẳng. Kiểm tra đường vàng bám tâm nét đứt, hai biên phù hợp với mặt đường và chấm đỏ nằm trên hướng cần đi.
 
-Pi lưu thông số trong `calibration.json` tại thư mục gốc. Tệp này phụ thuộc vào cách lắp camera và được loại khỏi Git. Khi đổi góc camera, cần hiệu chuẩn lại ngay cả khi giữ nguyên độ phân giải. Khung 30 × 40 cm là mốc đo khi hiệu chuẩn, chiều rộng đường được ước lượng từ ảnh.
+Pi lưu thông số trong `calibration.json` tại thư mục gốc. Tệp này phụ thuộc vào cách lắp camera và được loại khỏi Git. Khi đổi góc camera, cần hiệu chuẩn lại ngay cả khi giữ nguyên độ phân giải. Khung 30 × 40 cm là mốc đo khi hiệu chuẩn, chiều rộng đường lấy từ `ROAD_WIDTH_CM` trong [config.py](config.py) (31 cm giữa tâm hai băng keo biên, lòng đường 28 cm) rồi tinh chỉnh dần theo ảnh. Nếu đổi sa bàn, đo lại và sửa giá trị này.
+
+**Chọn góc nghiêng camera.** Webcam nhìn rộng theo ngang nhưng hẹp theo dọc, nên góc nghiêng quyết định xe có thấy cả vạch lẫn biển hay không. Ngẩng camera lên đến khi mép dưới ảnh vừa hết thấy mũi xe. Đặt xe cách tâm cua khoảng 25 cm (tính từ trục sau): ảnh phải thấy ít nhất nửa dưới của biển và băng keo biên. Cố định camera rồi mới hiệu chuẩn.
 
 ### Kết nối động cơ
 
@@ -55,9 +57,9 @@ Cổng mặc định là `/dev/ttyUSB0` ở 115200 baud. Có thể đặt biến
 ## Xe nhận diện đường và quyết định rẽ như thế nào?
 
 1. **Đổi góc nhìn.** Phép chiếu phối cảnh đưa ảnh về BEV 320 × 320 px ở 5 px/cm. Tọa độ tính từ tâm trục sau, chiều dương sang phải và về phía trước.
-2. **Nối vạch.** Bộ lọc dùng độ sáng và tương phản cục bộ để tách băng keo đen. Cửa sổ trượt nối các nét đứt theo hướng đường. Khi thiếu nét, xe dùng hai biên hoặc tạm suy tâm từ một biên cùng bề rộng đã đo gần đây.
+2. **Nối vạch.** Bộ lọc dùng độ sáng và tương phản cục bộ để tách băng keo đen. Cửa sổ trượt nối các nét đứt theo hướng đường. Nét đứt dài 8–10 cm được phân biệt với băng keo biên nhờ bề rộng. Khi thiếu nét hoặc không có nét giữa, xe dùng hai biên. Khi chỉ thấy một biên, xe suy ra tâm đường từ bề rộng đường đã biết.
 3. **Theo đường cong.** Cửa sổ tìm kiếm xoay theo tiếp tuyến. Đường nội suy Hermite nối các điểm theo thứ tự di chuyển, kể cả khi lối ra gần nằm ngang. Pure Pursuit nhìn gần hơn khi độ cong tăng rồi phân phối lệnh cho hai bánh cách nhau 12 cm.
-4. **Chọn nhánh.** Bộ nhận diện tìm biển xanh, tách mũi tên bằng Otsu và so với ba ảnh trong [pictures](pictures/). Biển cần ít nhất 3 phiếu trong cửa sổ 5 khung. Hệ thống đối chiếu hướng biển với các nhánh quan sát được.
+4. **Chọn nhánh.** Bộ nhận diện tìm biển xanh, tách mũi tên bằng Otsu và so với ba ảnh trong [pictures](pictures/). Biển cần ít nhất 3 phiếu trong cửa sổ 5 khung. Nếu mép trên của ảnh cắt mất đầu mũi tên, vị trí thân mũi tên (trái, giữa, phải) cho biết loại biển và cần 4 phiếu. Hệ thống đối chiếu hướng biển với các nhánh quan sát được. Nhánh được tìm từ nét đứt, hoặc từ băng keo biên chắn ngang phía trước khi không có nét giữa.
 5. **Đi qua vùng mù.** Khi lối vào khuất khỏi camera, Pi dùng chuyển động quang học (Optical Flow) hoặc tốc độ ước tính để cập nhật khoảng cách. Mốc đo khi chạy thẳng là khoảng 21 cm/s với lệnh 65/70. Xe không có encoder nên tốc độ và góc quay đều là ước lượng.
 
 ### Đọc trạng thái khi thử xe
@@ -67,6 +69,7 @@ Cổng mặc định là `/dev/ttyUSB0` ở 115200 baud. Có thể đặt biến
 | `PREVIEW` | Xem nhận diện và điểm đích trước khi bật điều khiển. |
 | `FOLLOW`, `CURVE_LEFT/RIGHT` | Bám đường thẳng hoặc cung cong. |
 | `APPROACH`, `OBSERVE` | Giảm tốc khi đến gần nhánh rẽ. Nếu đến gần mà chưa chọn được hướng, xe có thể dừng quan sát. |
+| `SEEK_SIGN` | Đã thấy giao lộ nhiều hướng nhưng chưa đọc được biển. Đi chậm tối đa 2,5 giây để biển lọt vào khung hình, sau đó dừng ở `OBSERVE`. |
 | `ADVANCE` | Ước lượng khoảng cách còn lại khi đầu cua khuất khỏi camera. |
 | `TURN_LEFT/RIGHT` | Rẽ gắt với lệnh bánh ngoài 140 và bánh trong 0. Mốc thời gian kết thúc là 1 giây, có thể thoát sớm theo góc quay hoặc đường ra. |
 | `REACQUIRE`, `ALIGN_EXIT` | Xác nhận vạch xuất hiện trở lại và căn xe theo đường ra. |
@@ -94,6 +97,6 @@ Khi xoay dò, `GUIDE` và `SCAN` dùng chung xung đề ±140 trong 0,15 giây, 
 | Thu ảnh, nhận diện vạch và đường cong | [camera_stream.py](handle_frame/camera_stream.py), [lane.py](handle_frame/lane.py), [curves.py](handle_frame/curves.py) |
 | Chuyển động và biển báo | [motion.py](handle_frame/motion.py), [sign_detector.py](handle_frame/sign_detector.py) |
 | Điều khiển, PWM và Serial | [guidance.py](send_control/guidance.py), [pwm.py](send_control/pwm.py), [controller.py](send_control/controller.py) |
-| Kiểm thử ngoại tuyến | [Thử bánh](tests/test_bench.py), [Đường cong](tests/test_curves.py), [Thoát cua](tests/test_exit.py) |
+| Kiểm thử ngoại tuyến | [Thử bánh](tests/test_bench.py), [Đường cong](tests/test_curves.py), [Thoát cua](tests/test_exit.py), [Bám đường vòng kín](tests/test_road.py), [Biển bị cắt](tests/test_sign_clip.py) |
 
 Các bài kiểm thử dùng dữ liệu mô phỏng hoặc đối tượng giả lập. Cần chạy trên sa bàn để đánh giá độ bám thực tế khi đổi ánh sáng, nguồn điện hoặc góc camera.

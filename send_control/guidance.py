@@ -2,6 +2,7 @@
 from collections import deque
 from statistics import median
 from .pwm import launch_pair
+from config import SIGN_CREEP_STOP_CM, SIGN_CREEP_MAX_SEC
 import math
 
 TRACK = 12.
@@ -86,7 +87,7 @@ class Guidance:
         self.yaw = self.steer = self.cool = 0.
         self.aim = None
         self.consume = False
-        self.advance_at = None
+        self.advance_at = self.creep_at = None
         self.align_at = -100.
         self.exit_until = self.recheck_until = -100.
         self.exit_angles = deque(maxlen=5)
@@ -217,7 +218,7 @@ class Guidance:
         if self.distance is None:
             return
         if self.distance > self.offset+23 and now-self.last_seen > .65:
-            self.distance = None
+            self.distance = self.creep_at = None
             self.votes.clear()
             self.choice = None
             return
@@ -230,7 +231,7 @@ class Guidance:
         self.errors.clear()
         self.side = self.lost = self.found = self.good = 0
         self.cool, self.steer = now+1., 0.
-        self.advance_at = None
+        self.advance_at = self.creep_at = None
         self.curve_votes.clear()
         self.curve_until = -100.
         self.consume = True
@@ -303,6 +304,8 @@ class Guidance:
         self.observe(obs['junction'], sign, now, ds)
         phase = 'FOLLOW'
         level = self.level
+        if self.state == 'OBSERVE':
+            self.started = now  # Leaving a standstill needs the launch pulse again.
         if self.advance_at is not None and now-self.advance_at > 3.2:
             # No progress through the blind zone. Retire the old distance and
             # reacquire without adding another forward pulse or forcing a turn.
@@ -315,7 +318,17 @@ class Guidance:
             phase = 'APPROACH'
             level = min(level,64)
             if (self.distance < self.offset+14 or path is None) and not self.choice:
-                return self.emit('OBSERVE', (0,0), limit)
+                # The camera sees little vertically. A tall sign only drops into
+                # view close up, so roll on slowly before stopping to observe.
+                if self.creep_at is None:
+                    self.creep_at = now
+                if (self.pending or self.distance <= SIGN_CREEP_STOP_CM
+                        or now-self.creep_at > SIGN_CREEP_MAX_SEC):
+                    return self.emit('OBSERVE', (0,0), limit)
+                phase, level = 'SEEK_SIGN', min(level,56)
+                if path is None:
+                    self.steer *= .65
+                    return self.emit(phase,wheels(level,self.balance,self.steer),limit)
             if self.distance <= TURN_RADIUS+.13*speed and self.choice:
                 if self.choice == 'STRAIGHT':
                     self.finish(now)
@@ -329,7 +342,10 @@ class Guidance:
                     self.advance_at = now
                 # Once the entrance is hidden, do not steer toward transverse dashes.
                 self.steer *= .65
-                return self.emit('ADVANCE',wheels(level,self.balance,self.steer),limit)
+                pair = wheels(level,self.balance,self.steer)
+                if now-self.started < .35:
+                    pair = launch_pair(pair,limit,self.balance,now-self.started,self.steer*TRACK/2)
+                return self.emit('ADVANCE',pair,limit)
         if path is None:
             self.exit_angles.clear()
             # One promising exit observation may flicker before the next

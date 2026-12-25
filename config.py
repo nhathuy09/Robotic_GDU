@@ -16,6 +16,10 @@ SERIAL_STOP_REPEAT=3
 SERIAL_FEEDBACK_TIMEOUT=0.35
 MOTOR_FRAME_TIMEOUT=0.22
 
+# Đo trên sa bàn: lòng đường 28 cm, tâm băng keo trái đến tâm băng keo phải khoảng 31 cm.
+ROAD_WIDTH_CM=31.
+ROAD_WIDTH_TOL_CM=6.
+
 PWM_SLIDER_MAX=176
 PWM_DEFAULT_LIMIT=176
 WHEEL_TEST_SEC=1.0
@@ -32,3 +36,6 @@ SIGN_VOTE_MIN = 3
 COOLDOWN_SEC = 0.25
 SAME_SIGN_BLOCK_SEC = 2.0
 LOCK_TIMEOUT_SEC = 7.0
+# Chưa đọc được biển thì bò thêm đến khi cách tâm giao lộ chừng này (cm, tính từ trục sau).
+SIGN_CREEP_STOP_CM = 13.
+SIGN_CREEP_MAX_SEC = 2.5

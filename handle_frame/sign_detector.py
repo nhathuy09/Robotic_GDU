@@ -60,6 +60,7 @@ class SignDetector:
         self.last_reason = "SEARCH"
         self.last_margin = 0.0
         self.last_edge = False
+        self.last_partial = False
         self._track_box = None
         self._vote_clock = 0.0
         self._last_update = time.monotonic()
@@ -121,6 +122,42 @@ class SignDetector:
         if np.ptp(upper) < 1.35 * max(1, np.ptp(stem)):
             return None
         return self._normalize(blob * 255), float(np.mean(stem)) / w
+
+    def _stem_label(self, crop):
+        """Read a sign whose top is cut off by the short vertical view.
+
+        The arrow head is gone but the stem still stands left of centre on a
+        right-turn sign, right of centre on a left-turn sign, and in the middle
+        on a straight-ahead sign. The sign is square, so its width gives the scale.
+        """
+        height, width = crop.shape[:2]
+        if width < 40 or not .45*width <= height <= .95*width:
+            return None
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        blue = cv2.inRange(hsv, self.blue_lower, self.blue_upper) > 0
+        level, _ = cv2.threshold(hsv[:, :, 2], 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+        white = (hsv[:, :, 2] > level) & (hsv[:, :, 1] < self.arrow_s_max) & ~blue
+        lo, hi = round(.13*width), round(.87*width)
+        centres, rows = [], range(round(height-.42*width), round(height-.24*width))
+        for row in rows:
+            line = white[row, lo:hi]
+            ends = np.flatnonzero(np.diff(np.pad(line.astype(np.int8), 1))).reshape(-1, 2)
+            ends = [(a, b) for a, b in ends if b-a > .03*width]
+            if len(ends) != 1 or np.count_nonzero(blue[row, lo:hi]) < .55*(hi-lo):
+                continue
+            a, b = ends[0]
+            if .06*width <= b-a <= .22*width:
+                centres.append((lo+(a+b)/2)/width)
+        # Under the stem there must be blue again, otherwise it is not this glyph.
+        foot = blue[round(height-.13*width):round(height-.09*width), lo:hi]
+        if len(centres) < .8*len(rows) or np.ptp(centres) > .08 or foot.mean() < .7:
+            return None
+        x = float(np.median(centres))
+        if .16 <= x <= .36:
+            return "RIGHT"
+        if .64 <= x <= .84:
+            return "LEFT"
+        return "STRAIGHT" if .45 <= x <= .55 else None
 
     @staticmethod
     def _same_track(a, b):
@@ -220,6 +257,7 @@ class SignDetector:
         self.last_reason = "SEARCH"
         self.last_margin = 0.0
         self.last_edge = False
+        self.last_partial = False
         # The camera clamps dt for the FSM. Also check real time for long gaps.
         now = time.monotonic()
         self._vote_clock += max(now - self._last_update, dt)
@@ -267,6 +305,12 @@ class SignDetector:
             x, y, bw, bh = cv2.boundingRect(cnt)
             box = (x, y, bw, bh)
             self.debug_candidates.append(box)
+            if y <= SIGN_TOP_MARGIN and x > SIGN_BORDER_MARGIN and x+bw < w-SIGN_BORDER_MARGIN:
+                label = self._stem_label(roi_top[y:y+bh, x:x+bw])
+                if label and not (self.block_left > 0.0 and label == self.blocked_label):
+                    # Ranked below any complete arrow in the same frame.
+                    matches.append((.40, area, label, box, None, 0., True))
+                    continue
             aspect = bw / float(bh)
             extent = area / float(bw * bh)
             edge = (x <= SIGN_BORDER_MARGIN or x+bw >= w-SIGN_BORDER_MARGIN
@@ -309,6 +353,7 @@ class SignDetector:
                 self.vote_buf.clear()
             self._track_box = self.last_bbox
             self.miss_frames = 0
+            self.last_partial = self.last_arrow_mask is None
             self.last_reason = "VOTING"
         else:
             self.miss_frames += 1
@@ -322,7 +367,9 @@ class SignDetector:
         if self.last_label and any(v and v != self.last_label for _, v in self.vote_buf):
             self.vote_buf.clear()
         self.vote_buf.append((self._vote_clock, self.last_label))
-        if self.last_label and sum(v == self.last_label for _, v in self.vote_buf) >= SIGN_VOTE_MIN:
+        # A stem alone is weaker evidence than a whole arrow: ask for one more vote.
+        needed = SIGN_VOTE_MIN + int(self.last_partial)
+        if self.last_label and sum(v == self.last_label for _, v in self.vote_buf) >= needed:
             self.locked_sign = self.last_label
             self.last_reason = "LOCKED"
             self.lock_age = 0.0

@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from .perspective import SCALE, SIZE
+from config import ROAD_WIDTH_CM, ROAD_WIDTH_TOL_CM
 
 
 @dataclass
@@ -66,7 +67,21 @@ def segment(bev, valid, wide):
                             np.ones((3, 3), np.uint8))
 
 
-def features(mask, offset, wide, contours=None):
+def long_dash(center, width, length, theta, area, valid):
+    """Centre dashes on this mat are 8-10 cm long but narrower than border tape."""
+    if not (35 < length <= 60 and 3 <= width <= 14 and area/length <= 12):
+        return False
+    # A border half outside the view looks equally thin. Need floor on both sides.
+    reach = width/2+5
+    for side in (-1, 1):
+        u = round(center[0]-side*reach*math.sin(theta))
+        v = round(center[1]+side*reach*math.cos(theta))
+        if not (0 <= u < SIZE and 0 <= v < SIZE and (valid is None or valid[v, u])):
+            return False
+    return True
+
+
+def features(mask, offset, wide, contours=None, valid=None):
     solid = np.zeros_like(mask)
     dashes, cross = [], []
     if contours is None:
@@ -77,11 +92,20 @@ def features(mask, offset, wide, contours=None):
             continue
         (u, v), dims, angle = cv2.minAreaRect(contour)
         width, length = sorted(dims)
-        if length > 35:
+        theta = math.radians(angle + (90 if dims[0] < dims[1] else 0))
+        if long_dash((u, v), width, length, theta, area, valid):
+            # Three samples keep the heading and bridge the 8-10 cm gaps.
+            for k in (-.4, 0., .4):
+                x = (u+k*length*math.cos(theta)-160)/SCALE
+                s = offset+(SIZE-v-k*length*math.sin(theta))/SCALE
+                if abs(math.sin(theta)) > .57:
+                    dashes.append((x, s))
+                if abs(math.cos(theta)) > .72:
+                    cross.append((s, x))
+        elif length > 35:
             cv2.drawContours(solid, [contour], -1, 255, -1)
         elif (3 <= width <= 15 and 7 <= length <= 32 and
               1.17 <= length/width <= 6 and area >= .48*width*length):
-            theta = math.radians(angle + (90 if dims[0] < dims[1] else 0))
             x, s = (u-160)/SCALE, offset+(SIZE-v)/SCALE
             if abs(math.sin(theta)) > .57:
                 dashes.append((x, s))
@@ -92,14 +116,16 @@ def features(mask, offset, wide, contours=None):
 
 def slices(mask, offset, wide, step=15):
     """Horizontal slices, one centre per narrow run, no global histogram peak."""
+    rows = np.arange(310, 0 if wide else 25, -step)
+    total = np.cumsum(mask > 0, axis=0, dtype=np.int32)
+    # One padded column on each side closes runs that touch the image border.
+    hits = np.zeros((len(rows), mask.shape[1]+2), np.int8)
+    hits[:, 1:-1] = total[rows+7]-total[rows-8] >= 6
+    index, ends = np.nonzero(np.diff(hits, axis=1))
     points = []
-    for row in range(310, 0 if wide else 25, -step):
-        strip = mask[row-7:row+8]
-        hits = np.count_nonzero(strip, axis=0) >= 6
-        ends = np.flatnonzero(np.diff(np.pad(hits.astype(np.int8), 1)))
-        for lo, hi in ends.reshape(-1, 2):
-            if 3 <= hi-lo <= 20 and (wide or 5 < lo < 310):
-                points.append(((lo+hi-1-320)/10, offset+(SIZE-row)/SCALE))
+    for row, lo, hi in zip(rows[index[::2]].tolist(), ends[::2].tolist(), ends[1::2].tolist()):
+        if 3 <= hi-lo <= 20 and (wide or 5 < lo < 310):
+            points.append(((lo+hi-1-320)/10, offset+(SIZE-row)/SCALE))
     return points
 
 
@@ -220,6 +246,72 @@ def branches(center, cross, solid, offset):
     return {key:b for key,b in found.items() if b.distance-first < 6}
 
 
+def road_gap(left, right, s):
+    """Width across the road, not along the image row, so a tilted car reads the same."""
+    slope = (left.slope(s)+right.slope(s))/2
+    return (right.x(s)-left.x(s))/math.sqrt(1+slope*slope)
+
+
+def beside(edge, side, half):
+    """Centreline parallel to one border. side=+1 when the border is on the left."""
+    slope = edge.slope(edge.points[:, 1])
+    norm = np.sqrt(1+slope*slope)
+    points = edge.points + side*half*np.column_stack((1/norm, -slope/norm))
+    return fit(points)
+
+
+def border_corner(solid, valid, center, width, offset):
+    """Find a corner from the border tape alone: a line closing the road ahead.
+
+    Each side must be seen as open or closed. An unseen side returns None, so a
+    T-junction is never mistaken for a single bend.
+    """
+    if center is None:
+        return None
+    sideways = [(offset+32-v, 32-u) for v, u in slices(solid.T, 0, True, step=10)]
+    last = float(center.points[-1, 1])
+    lines = windows(sideways, 5., 1.45, 5)
+    for line in sorted(lines, key=lambda t: float(np.median(t.points[:, 0]))):
+        far = float(np.median(line.points[:, 0]))
+        for _ in range(3):
+            anchor = min(far, last)
+            lean = float(center.slope(anchor))
+            x = float(center.x(anchor)+lean*(far-anchor))
+            far = float(line.x(x))
+        slope = float(line.slope(x))
+        lo, hi = line.points[:, 1].min(), line.points[:, 1].max()
+        # A bent centre stripe reaches 12 cm sideways. The border runs far longer.
+        if (hi-lo < 16 or abs(x) > 20 or abs(lean) > .7 or abs(slope+lean) > .35
+                or not lo-2 <= x <= hi+2 or not offset < far < offset+64):
+            continue
+        norm = math.sqrt(1+lean*lean)
+        ahead = np.array([lean, 1.])/norm
+        right = np.array([1., -lean])/norm
+        middle = np.array([x, far]) - ahead*width/2
+        paths = []
+        for side, label in ((-1, 'LEFT'), (1, 'RIGHT')):
+            # Is there border tape across the side opening? Skip its middle, where
+            # the centre dashes of the outgoing road lie.
+            seen = blocked = 0
+            for step in (-7., -5., -3.5, 3.5, 5.):
+                row = [middle+ahead*step+right*side*(width/2+d) for d in np.arange(-5., 5.1, .5)]
+                px = [(round(SIZE/2+SCALE*p[0]), round(SIZE-SCALE*(p[1]-offset))) for p in row]
+                px = [(u, v) for u, v in px if 0 <= u < SIZE and 0 <= v < SIZE and valid[v, u]]
+                if len(px) >= 16:
+                    seen += 1
+                    blocked += any(solid[v, u] for u, v in px)
+            if seen < 4:
+                return None
+            reach = side*((hi if side > 0 else lo)-x)
+            if blocked <= 1 and reach > width/2+3:
+                paths.append(label)
+            elif blocked < 3:
+                return None
+        if paths and middle[1] > offset-5:
+            return dict(distance=round(float(middle[1]), 2), paths=paths, routes={})
+    return None
+
+
 def recovery_hint(dots, cross, near):
     """Direction only. Oblique marks cannot by themselves start a turn."""
     points = list(set(dots + [(x,s) for s,x in cross]))
@@ -247,13 +339,13 @@ class Lane:
         self.valid = cv2.erode(view.valid.astype('uint8'), np.ones((5, 5), np.uint8)).astype(bool)
         self.previous = None
         self.curve_at, self.curve_anchor = -100., None
-        self.width = None
-        self.width_at = self.seen = -100.
+        self.width = ROAD_WIDTH_CM
+        self.seen = -100.
 
     def analyze(self, bev, now, wide=False, choice=None):
         mask = segment(bev, self.valid, wide)
         contours = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[0]
-        solid, dots, cross = features(mask, self.offset, wide, contours)
+        solid, dots, cross = features(mask, self.offset, wide, contours, self.valid)
         near = self.offset+10
         prior = self.previous if now-self.seen < .45 else None
         anchor = prior.x(near) if prior else 0.
@@ -286,34 +378,41 @@ class Lane:
             pool = [t for t in borders if 5 < sign*(t.x(near)-ref) < 29
                     and (not dash or abs(t.slope(near)-dash.slope(near)) < .65)]
             selected = max(pool, key=lambda t: t.score-.02*abs(abs(t.x(near)-ref)
-                           -(self.width/2 if self.width else 14)), default=None)
+                           -self.width/2), default=None)
             if sign < 0:
                 left = selected
             else:
                 right = selected
         pair = None
         if left and right:
-            gap = right.x(near)-left.x(near)
-            far_gap = right.x(near+10)-left.x(near+10)
+            gap = road_gap(left, right, near)
+            far_gap = road_gap(left, right, near+10)
             mid = (left.x(near)+right.x(near))/2
-            if (12 < gap < 54 and abs(gap-far_gap) < gap*.28
+            if (abs(gap-ROAD_WIDTH_CM) < ROAD_WIDTH_TOL_CM and abs(gap-far_gap) < gap*.28
                     and (not dash or abs(mid-ref) < .2*gap)):
-                self.width = gap if self.width is None else .8*self.width+.2*gap
-                self.width_at = now
+                self.width = .8*self.width+.2*gap
                 pair = Track((left.coeff+right.coeff)/2, min((left,right),
                              key=lambda t:t.points[-1,1]).points, min(left.score,right.score)*.82)
-        center = dash or pair
-        mode = 'DASH' if dash else 'EDGES' if pair else 'LOST'
-        if not center and self.width and now-self.width_at < .85 and prior and bool(left) != bool(right):
-            edge = left or right
-            coeff = edge.coeff.copy()
-            coeff[2] += self.width*(.5 if left else -.5)
-            single = Track(coeff, edge.points, .35)
-            if abs(single.x(near)-anchor) < 5:
-                center, mode = single, 'EDGE'
+        # One isolated dash gives a weaker heading than two long borders.
+        center = pair if pair and (not dash or pair.score > dash.score) else dash
+        mode = 'LOST' if center is None else 'DASH' if center is dash else 'EDGES'
+        if not center:
+            # The road width is known, so one border is enough. Without a recent
+            # track the car must already sit near the middle to tell the sides apart.
+            singles = []
+            for edge, side in ((left, 1), (right, -1)):
+                single = beside(edge, side, self.width/2) if edge else None
+                if single is None:
+                    continue
+                shift = abs(single.x(near)-anchor)
+                if shift < (5 if prior else 8) and (prior or abs(single.slope(near)) < .45):
+                    single.score = min(.55, .6*edge.score)
+                    singles.append((shift, single))
+            if singles:
+                center, mode = min(singles, key=lambda v: v[0])[1], 'EDGE'
         if center and prior and abs(center.x(near)-anchor) > 8 and center.score < .65:
             center, mode = None, 'LOST'
-        if center and mode != 'EDGE':
+        if center:
             if prior and abs(center.x(near)-anchor) < 4:
                 center.coeff = .72*center.coeff+.28*prior.coeff
             self.previous, self.seen = center, now
@@ -326,6 +425,8 @@ class Lane:
                 labels.append('STRAIGHT')
             junction = dict(distance=round(distance,2), paths=labels,
                             routes={k:b.route.round(2).tolist() for k,b in exits.items()})
+        else:
+            junction = border_corner(solid, self.valid, center or prior, self.width, self.offset)
         # Never replace an intersection with multiple choices or a conflicting sign.
         recent = self.curve_anchor if now-self.curve_at < .45 else None
         curve = stripe_curve(contours, self.offset, dots, cross, recent)
