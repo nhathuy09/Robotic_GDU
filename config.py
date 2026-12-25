@@ -16,6 +16,10 @@ SERIAL_STOP_REPEAT=3
 SERIAL_FEEDBACK_TIMEOUT=0.35
 MOTOR_FRAME_TIMEOUT=0.22
 
+# Đo trên sa bàn: lòng đường 28 cm, tâm băng keo trái đến tâm băng keo phải khoảng 31 cm.
+ROAD_WIDTH_CM=31.
+ROAD_WIDTH_TOL_CM=6.
+
 PWM_SLIDER_MAX=176
 PWM_DEFAULT_LIMIT=176
 WHEEL_TEST_SEC=1.0
