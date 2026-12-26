@@ -2,6 +2,7 @@ from calibration_ui import calibration_panel
 import time
 from fastapi import Response
 from nicegui import app, run, ui
+from send_control.guidance import NOMINAL_SPEED
 from config import CAM_FPS,CAM_INDEX,CAM_ROTATE_180,CAP_HEIGHT,CAP_WIDTH,PWM_SLIDER_MAX,WHEEL_TEST_SEC
 
 RESOLUTIONS={"640x480":"640×480 (4:3)","1280x720":"1280×720 (16:9)","320x240":"320×240"}
@@ -138,6 +139,7 @@ class Dashboard:
                     calibrate = calibration_panel(worker)
                     nav = ui.label().classes("metric-value")
                     route = ui.label()
+                    hint = ui.label().classes("text-red-600 font-bold")
                     ui.label("Xanh dương / xanh lá · biên trái / phải. Vàng · đường bám. Đỏ · mục tiêu.").classes("text-xs")
 
         def refresh():
@@ -170,6 +172,12 @@ class Dashboard:
             distance = data.get('distance') if data.get('distance') is not None else j.get('distance')
             route.text = (f"Biển {data.get('sign') or '—'} · Nhánh {data.get('choice') or ', '.join(j.get('paths',[])) or '—'}"
                           f" · Cách {distance if distance is not None else '—'} cm · Pi {data.get('command',(0,0))}")
+            ahead = data.get('turn_in')
+            if data.get('turning'):
+                route.text += " · ĐANG RẼ"
+            elif ahead is not None:
+                route.text += f" · Bẻ lái sau {ahead} cm (~{max(0, ahead)/NOMINAL_SPEED:.1f} s)"
+            hint.text = worker.advice()
             if worker.running and worker.latest_frame_jpg:preview.set_source(f"/preview/camera.jpg?t={time.monotonic_ns()}")
             badge.text="CAMERA ĐANG BẬT" if worker.running else "CAMERA ĐANG TẮT"
             fps_text.text=f"{worker.fps:.1f} FPS" if worker.running else "—"

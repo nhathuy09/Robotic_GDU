@@ -2,12 +2,16 @@
 from collections import deque
 from statistics import median
 from .pwm import launch_pair
-from config import SIGN_CREEP_STOP_CM, SIGN_CREEP_MAX_SEC
+from config import (SIGN_CREEP_STOP_CM, SIGN_CREEP_MAX_SEC, WHEEL_MIN_PWM, WHEEL_RESTART_PWM,
+                    WHEEL_RESTART_SEC)
 import math
 
 TRACK = 12.
 NOMINAL_SPEED = 21.  # measured straight at 65/70. Other speeds are estimates.
-TURN_RADIUS = TRACK/2
+TURN_RADIUS = 12.  # Quarter circle through the junction, tangent to both centrelines.
+TURN_LOOKAHEAD = 9.
+TURN_MAX_SEC = 3.
+CM_PER_PWM = NOMINAL_SPEED/67.5
 SPIN_START = 140
 SPIN_START_SEC = .15
 SPIN_HOLD = 112
@@ -40,6 +44,8 @@ def pursue(path, speed, offset, route=None):
     if curve is not None:
         # Walk in arc order. A horizontal exit has multiple x for the same s.
         length = max(offset+5., 21+.48*speed-min(7.,curve.angle*.095))
+        if math.hypot(*curve.route[0]) < 12 and curve.angle > 45:
+            length = min(length, 18.)   # a tight bend known right up to the wheels
         target = branch_target(curve.route,length)
         if target is None:
             target = min(curve.route,key=lambda p: abs(math.hypot(*p)-length))
@@ -64,12 +70,50 @@ def pursue(path, speed, offset, route=None):
     return 2*x/(s*s+x*x), (round(x, 2), round(float(s), 2))
 
 
-def wheels(level, balance, curvature):
-    # First-order speed/PWM model around the loaded straight measurement.
+def wheels(level, balance, curvature, floor=WHEEL_MIN_PWM):
+    """First-order speed/PWM model around the loaded straight measurement.
+
+    Neither wheel goes below `floor`: a wheel that stops in a bend does not start
+    again by itself. The difference between the wheels, so the turn rate, is kept.
+    """
     ratio = clamp(curvature*TRACK/2, 1.)
     left = round(level*(1+ratio)) + min(balance, 0)
     right = round(level*(1-ratio)) - max(balance, 0)
+    lift = max(0, floor-min(left, right)) if level >= floor else 0
+    left, right = left+lift, right+lift
     return max(0,left), max(0,right)
+
+
+def arc_route(side, radius=TURN_RADIUS):
+    """Planned route in junction coordinates (right, forward), origin at its centre."""
+    route = [(0., -60.), (0., -radius)]
+    if not side:
+        return [(0., -60.), (0., 80.)]
+    for i in range(1, 13):
+        a = math.pi/2*i/12
+        route.append((side*radius*(1-math.cos(a)), radius*math.sin(a)-radius))
+    return route+[(side*80., 0.)]
+
+
+def look_ahead(route, x, y, reach):
+    """Point `reach` cm further along the route than the point nearest the car."""
+    best = None
+    travelled = 0.
+    for (ax, ay), (bx, by) in zip(route, route[1:]):
+        dx, dy = bx-ax, by-ay
+        size = math.hypot(dx, dy)
+        t = min(1., max(0., ((x-ax)*dx+(y-ay)*dy)/size**2))
+        gap = math.hypot(ax+t*dx-x, ay+t*dy-y)
+        if best is None or gap < best[0]:
+            best = gap, travelled+t*size
+        travelled += size
+    goal = best[1]+reach
+    for (ax, ay), (bx, by) in zip(route, route[1:]):
+        size = math.hypot(bx-ax, by-ay)
+        if goal <= size:
+            return ax+(bx-ax)*goal/size, ay+(by-ay)*goal/size
+        goal -= size
+    return route[-1]
 
 
 class Guidance:
@@ -77,6 +121,7 @@ class Guidance:
         self.offset, self.level, self.balance = offset, level, balance
         self.state = 'READY'
         self.pair = (0, 0)
+        self.idle, self.kick = [None, None], [-1., -1.]  # per wheel: idle since, kick until
         self.errors = deque(maxlen=8)
         self.votes = deque(maxlen=5)
         self.lost = self.found = self.good = 0
@@ -87,7 +132,7 @@ class Guidance:
         self.yaw = self.steer = self.cool = 0.
         self.aim = None
         self.consume = False
-        self.advance_at = self.creep_at = None
+        self.creep_at = None
         self.align_at = -100.
         self.exit_until = self.recheck_until = -100.
         self.exit_angles = deque(maxlen=5)
@@ -98,13 +143,34 @@ class Guidance:
         self.curve_side = 0
         self.curve_until = -100.
         self.spin_boost = False
+        self.pose = None  # (x, y, yaw) against the junction centre while crossing it.
+        self.unseen, self.turned = 0., None
+        self.turn_at, self.boost, self.lead = -100., 1., 0.
 
     def emit(self, phase, pair, limit):
         if not phase.startswith(('GUIDE_', 'SCAN_')):
             self.spin_boost = False
         self.state = phase
-        self.pair = tuple(int(clamp(x, limit)) for x in pair)
+        self.pair = self.restart([int(clamp(x, limit)) for x in pair], limit)
         return self.pair
+
+    def restart(self, pair, limit):
+        """Kick a wheel that has been standing still while the car was driving."""
+        now = self.previous or 0.
+        for k, power in enumerate(pair):
+            if abs(power) < WHEEL_MIN_PWM-5:
+                if self.idle[k] is None:
+                    self.idle[k] = now
+                self.kick[k] = -1.
+                continue
+            if self.state.startswith('TURN_'):
+                continue    # the planned arc allows for it: kick once it is over
+            if self.idle[k] is not None and now-self.idle[k] >= .08:
+                self.kick[k] = now+WHEEL_RESTART_SEC
+            self.idle[k] = None
+            if now < self.kick[k]:
+                pair[k] = int(math.copysign(max(abs(power), min(limit, WHEEL_RESTART_PWM)), power))
+        return tuple(pair)
 
     def pivot(self, phase, now, limit, fine):
         # Share a single kick across GUIDE and SCAN in the same direction.
@@ -203,35 +269,40 @@ class Guidance:
             self.pending = None
         if self.distance is not None:
             self.distance -= ds
-        if self.advance_at is not None and self.choice:
-            return
+            self.unseen += ds
         self.votes.append(junction)
         if junction:
             distance = junction['distance']
             related = [j for j in self.votes if j and abs(j['distance']-distance)<7]
             options = [label for label in ('LEFT','RIGHT','STRAIGHT')
                        if sum(label in j['paths'] for j in related)>=3]
-            if options and (self.distance is None or abs(distance-self.distance)<10):
+            if options and (self.distance is None or abs(distance-self.distance)<15):
                 self.distance = distance if self.distance is None else .6*self.distance+.4*distance
                 self.options = options
-                self.last_seen = now
+                self.last_seen, self.unseen = now, 0.
         if self.distance is None:
             return
-        if self.distance > self.offset+23 and now-self.last_seen > .65:
+        # The side roads leave the view well before the turn. Remember the junction
+        # over a travelled distance, so a slow car does not forget it.
+        if self.distance > self.offset+23 and (now-self.last_seen > 4. or (
+                now-self.last_seen > .65 and self.unseen > 16.)):
             self.distance = self.creep_at = None
             self.votes.clear()
             self.choice = None
             return
-        self.choice = (self.pending if self.pending in self.options else None) if self.pending else (
-            self.options[0] if len(self.options)==1 else None)
+        # A road with a single way on is a bend, whatever the next sign says.
+        self.choice = self.options[0] if len(self.options)==1 else (
+            self.pending if self.pending in self.options else None)
 
     def finish(self, now):
+        self.turned = self.choice
         self.distance = self.choice = self.pending = None
         self.votes.clear()
         self.errors.clear()
         self.side = self.lost = self.found = self.good = 0
+        self.pose = None
         self.cool, self.steer = now+1., 0.
-        self.advance_at = self.creep_at = None
+        self.creep_at = None
         self.curve_votes.clear()
         self.curve_until = -100.
         self.consume = True
@@ -262,26 +333,110 @@ class Guidance:
         lead = clamp(.32*rate, .22)
         return 2*math.sin(bearing+lead)/math.hypot(x,s)
 
+    def expected_turn(self):
+        """Yaw rate (deg/s) and radius (cm) the wheels were told to make."""
+        left, right = self.pair[0]-min(self.balance, 0), self.pair[1]+max(self.balance, 0)
+        rate = abs(left-right)*CM_PER_PWM/TRACK
+        return math.degrees(rate), min(200., (left+right)*CM_PER_PWM/2/max(rate, .01))
+
+    def expected_motion(self, dt):
+        """Forward cm and right yaw in degrees from the last command alone."""
+        left, right = self.pair[0]-min(self.balance, 0), self.pair[1]+max(self.balance, 0)
+        if not any(self.pair):
+            return 0., 0.
+        return (left+right)/2*CM_PER_PWM*dt, math.degrees((left-right)*CM_PER_PWM/TRACK)*dt
+
+    def begin(self, path, now, square=None):
+        """Plan the quarter circle from the measured distance and road heading."""
+        x = yaw = 0.
+        if path is not None:
+            slope = float(path.slope(self.offset+10))
+            if abs(slope) < .5:
+                yaw = -math.degrees(math.atan(slope))
+                x = clamp(-float(path.x(self.offset+10))+slope*(self.offset+10), 8.)
+        if square is not None and abs(square) < 30:
+            yaw = square    # the path may already curve into the turn
+        self.side = {'RIGHT': 1, 'LEFT': -1}.get(self.choice, 0)
+        self.pose = [x, -self.distance, yaw]
+        self.turn_at, self.yaw, self.good, self.boost = now, 0., 0, 1.
+        self.route = arc_route(self.side)
+
     def turn(self, path, obs, now, dt, motion, limit):
-        if self.state.startswith('TURN_'):
-            self.yaw += self.side*motion[1] if motion else 90*dt
-        self.good = self.good+1 if (path and obs['source'] in ('DASH','EDGES')
-            and abs(path.slope(self.offset+10)) < .55
-            and abs(path.x(self.offset+10)) < 10 and self.yaw >= 48) else 0
-        if self.good >= 2 or self.yaw >= 84 or now-self.turn_at >= 1.:
-            self.last_direction = self.side
+        """Track the planned route by dead reckoning, corrected by the square mat."""
+        if self.pose is None:
+            self.pose = [0., -TURN_RADIUS, 0.]
+            self.route = arc_route(self.side)
+        x, y, yaw = self.pose
+        rate, _ = self.expected_turn()
+        spin = math.copysign(rate, self.pair[0]-min(self.balance, 0)-self.pair[1]-max(self.balance, 0))
+        expected = spin*dt
+        moved = motion[1] if motion else expected
+        ds = max(0., motion[0]) if motion else NOMINAL_SPEED*max(0, sum(self.pair)/2)/67.5*dt
+        square = obs.get('square')
+        turned = yaw+moved
+        if square is not None:
+            # The tape gives yaw modulo 90 degrees. The estimate picks the quadrant.
+            error = (square-turned+45) % 90-45
+            if abs(error) < 28:
+                turned += .7*error
+        middle = math.radians((yaw+turned)/2)
+        x, y = x+ds*math.sin(middle), y+ds*math.cos(middle)
+        # Push harder only when the measured rotation lags well behind the command.
+        if dt and (square is not None or motion) and abs(expected) > 1.5:
+            lagging = (turned-yaw)/expected < .45
+            self.boost = min(1.35, self.boost+.03) if lagging else max(1., self.boost-.03)
+        yaw = turned
+        progress = self.side*yaw
+        # Until the arc starts the junction may still be in view: keep correcting.
+        junction = obs.get('junction')
+        if junction and abs(yaw) < 20 and self.choice in junction['paths']:
+            error = -junction['distance']-y
+            if abs(error) < 8:
+                y += .35*error
+        if path is not None and abs(yaw) < 15 and y < -TURN_RADIUS-4 and obs['source'] != 'EDGE':
+            slope = float(path.slope(self.offset+10))
+            seen = slope*(self.offset+10)-float(path.x(self.offset+10))
+            if abs(slope) < .4 and abs(seen-x) < 6:
+                x += .3*(seen-x)
+        self.pose = [x, y, yaw]
+        self.yaw = progress if self.side else 0.
+        self.distance = max(0., -y)
+        lined_up = (path is not None and obs['source'] in ('DASH', 'EDGES')
+                    and abs(path.slope(self.offset+10)) < .55
+                    and abs(path.x(self.offset+10)) < 10)
+        left_junction = progress >= 58 if self.side else y > 4
+        self.good = self.good+1 if lined_up and left_junction else 0
+        beyond = self.side*x > 32 if self.side else y > 34
+        if (self.good >= 2 or beyond or progress > 125
+                or now-self.turn_at >= TURN_MAX_SEC+max(0., self.lead)):
+            turned_corner = bool(self.side)
+            self.last_direction = self.side or self.last_direction
             self.finish(now)
             self.align_at = now
-            self.exit_until = now+3.5
+            if turned_corner:
+                self.exit_until = now+3.5
             self.exit_angles.clear()
             self.recheck_until = -100.
             if path is None:
                 return self.search(now,limit)
+            self.steer = 0.
             return self.emit('ALIGN_EXIT', wheels(57,self.balance,0.),limit)
-        # Pure pursuit on an axle-tangent quarter circle. At R=track/2
-        # the inner wheel is stationary and the outside command is 140.
-        pair = wheels(70,0,self.side/TURN_RADIUS)
-        return self.emit('TURN_'+self.choice,pair,limit)
+        gx, gy = look_ahead(self.route, x, y, TURN_LOOKAHEAD)
+        c, s = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+        right, ahead = (gx-x)*c-(gy-y)*s, (gx-x)*s+(gy-y)*c
+        self.aim = round(right, 2), round(ahead, 2)
+        curvature = clamp(2*right/max(16., right*right+ahead*ahead), 1/7.)
+        started = y > -TURN_RADIUS-.13*NOMINAL_SPEED*self.level/70
+        if started and self.side:
+            phase, level = 'TURN_'+self.choice, 70*self.boost
+        else:
+            phase, level = 'ADVANCE' if y < -TURN_RADIUS else 'CROSS', min(self.level, 64)
+            curvature = clamp(curvature, .06)
+        pair = wheels(level, self.balance, curvature, 0)    # a tight arc may stop the inner wheel
+        age = now-self.started
+        if age < .35:
+            pair = launch_pair(pair, limit, self.balance, age, curvature*TRACK/2)
+        return self.emit(phase, pair, limit)
 
     def step(self, path, obs, sign, now, motion, limit):
         self.consume = False
@@ -294,7 +449,7 @@ class Guidance:
         self.held_aim = False
         if self.state == 'READY' and not path:
             return self.emit('READY',(0,0),limit)
-        if self.side:
+        if self.side or self.pose is not None:
             return self.turn(path,obs,now,dt,motion,limit)
         speed = NOMINAL_SPEED * self.level/70
         estimate = NOMINAL_SPEED*max(0,sum(self.pair)/2)/67.5
@@ -306,14 +461,6 @@ class Guidance:
         level = self.level
         if self.state == 'OBSERVE':
             self.started = now  # Leaving a standstill needs the launch pulse again.
-        if self.advance_at is not None and now-self.advance_at > 3.2:
-            # No progress through the blind zone. Retire the old distance and
-            # reacquire without adding another forward pulse or forcing a turn.
-            self.last_direction = {'RIGHT':1, 'LEFT':-1}.get(self.choice,self.last_direction)
-            self.finish(now)
-            if path is None:
-                return self.search(now,limit,motion,obs.get('hint'),obs.get('edge_heading'),scan_only=True)
-            self.align_at = now
         if self.distance is not None:
             phase = 'APPROACH'
             level = min(level,64)
@@ -329,23 +476,12 @@ class Guidance:
                 if path is None:
                     self.steer *= .65
                     return self.emit(phase,wheels(level,self.balance,self.steer),limit)
-            if self.distance <= TURN_RADIUS+.13*speed and self.choice:
-                if self.choice == 'STRAIGHT':
-                    self.finish(now)
-                else:
-                    self.side = 1 if self.choice == 'RIGHT' else -1
-                    self.turn_at, self.yaw = now, 0.
-                    return self.turn(path,obs,now,0,None,limit)
-            elif self.choice and (self.advance_at is not None or self.distance < self.offset+12 or
-                                  (path is None and self.distance < self.offset+23)):
-                if self.advance_at is None:
-                    self.advance_at = now
-                # Once the entrance is hidden, do not steer toward transverse dashes.
-                self.steer *= .65
-                pair = wheels(level,self.balance,self.steer)
-                if now-self.started < .35:
-                    pair = launch_pair(pair,limit,self.balance,now-self.started,self.steer*TRACK/2)
-                return self.emit('ADVANCE',pair,limit)
+            # Commit once the junction is close, or as soon as the tape runs out.
+            if self.choice and (self.distance < TURN_RADIUS+14 or
+                                (path is None and self.distance < self.offset+45)):
+                self.lead = (self.distance-TURN_RADIUS)/14
+                self.begin(path, now, obs.get('square'))
+                return self.turn(path,obs,now,0.,None,limit)
         if path is None:
             self.exit_angles.clear()
             # One promising exit observation may flicker before the next

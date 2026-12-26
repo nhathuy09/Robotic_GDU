@@ -49,7 +49,10 @@ class CurveTest(unittest.TestCase):
             self.assertIn('TURN_'+label,states)
             self.assertNotIn('TURN_'+label,states[:45])
             self.assertFalse(any(s.startswith('SCAN') for s in states))
-            self.assertEqual(pilot.pair, (140,0) if side==1 else (0,140))
+            # The quarter circle drives the outer wheel harder and never reverses.
+            outer,inner = pilot.pair[::side]
+            self.assertGreater(outer, inner+60)
+            self.assertGreaterEqual(inner, 0)
 
     def test_no_pivot_without_continuation(self):
         for image in (scene(46,continuous=False),scene(50,exits=False),

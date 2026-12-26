@@ -88,23 +88,26 @@ def stripe_curve(contours, offset, dots, cross, prior=None):
     best, best_rank = None, -1
     for contour in contours:
         area = cv2.contourArea(contour)
-        if not 95 <= area <= 780:
+        if not 95 <= area <= 1400:
             continue
         (u,v),dims,_ = cv2.minAreaRect(contour)
         width,length = sorted(dims)
-        if not (32 <= length <= 80 and 8 <= width <= 26 and
-                3.5 <= area/length <= 11 and width < .52*length and abs(u-SIZE/2)<110):
+        # The mat's corner stripe has two 12 cm arms: about 89 x 40 px when flat.
+        if not (32 <= length <= 105 and 8 <= width <= 48 and
+                3.5 <= area/length <= 13.5 and width < .56*length and abs(u-SIZE/2)<110):
             continue
         arc = arc_samples(contour, offset)
         directions = np.degrees(np.arctan2(*(arc[2:]-arc[:-2]).T))
         change = directions[-1]-directions[0]
         side = 1 if change>0 else -1
-        if not (25 < abs(change) < 85 and abs(directions[0])<40 and
-                40 < side*directions[-1] < 102 and min(side*np.diff(directions))>-6):
+        if not (25 < abs(change) < 104 and abs(directions[0])<40 and
+                40 < side*directions[-1] < 118 and min(side*np.diff(directions))>-6):
             continue
         # The end bins lie inside the stroke. Continue their tangent to the next dash.
-        entry = directions[0]-.3*change
-        exit_angle = directions[-1]+.35*change
+        # A stripe that already shows the whole bend has straight arms: nothing to add.
+        rest = min(1., max(0., (90-abs(change))/25))
+        entry = directions[0]-.3*change*rest
+        exit_angle = directions[-1]+.35*change*rest
         tail = extend(arc[-1],exit_angle,outgoing,3)
         head = extend(arc[0],entry+180,dots,6,gap=19)
         tracked = (prior is not None and side==prior[0] and
@@ -133,7 +136,7 @@ def stripe_curve(contours, offset, dots, cross, prior=None):
             n = 1/math.tan(math.radians(exit_angle))
             dx,ds = arc[-1]-arc[0]
             reach = (ds-n*dx)/(1-n*m)
-            if 2 < reach < 13:
+            if 2 < reach < 16:
                 corner = float(arc[0,1]+reach)
         rank = 3*int(tracked)+min(len(head),2)+min(len(tail),2)-abs(arc[0,0])/25
         if rank > best_rank:

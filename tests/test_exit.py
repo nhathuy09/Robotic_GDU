@@ -11,7 +11,7 @@ class ExitTest(unittest.TestCase):
         self.p.started = -1
         self.p.previous = 0
         self.p.side = 1
-        self.p.turn_at = -1.
+        self.p.turn_at = -4.  # Past TURN_MAX_SEC, so the turn ends here.
         self.p.state = 'TURN_RIGHT'
         self.p.choice = 'RIGHT'
         self.seen = dict(source='DASH', linked=3, confidence=.56, junction=None)

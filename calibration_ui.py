@@ -35,7 +35,7 @@ def calibration_panel(worker):
             try:
                 candidate = Perspective(profile, points, float(near.value)-15)
                 sample.set_source(jpeg_url(candidate.preview(frozen)))
-                message.set_text('Kiểm tra khung vàng 30 × 40 cm trước khi lưu.')
+                message.set_text(f'Khung đo được 30 × {candidate.length_cm:.0f} cm. Nếu khác khung thật, chọn lại các góc.')
             except ValueError as exc:
                 message.set_text(str(exc))
         else:

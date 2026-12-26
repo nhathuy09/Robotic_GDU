@@ -18,7 +18,7 @@ ORIGIN = np.array([150., 60.])  # world cm of the canvas corner
 
 
 def mat(kind, dashes):
-    """Draw at 5 px/cm. kind: RIGHT, LEFT or T."""
+    """Draw at 5 px/cm. kind: RIGHT, LEFT, T or X."""
     img = np.full((1300, 1500, 3), 215, np.uint8)
 
     def tape(points, width):
@@ -26,8 +26,10 @@ def mat(kind, dashes):
         cv2.polylines(img, [np.int32(px.round())], False, (45, 45, 45), round(width*5))
 
     top, inner = CORNER+HALF, CORNER-HALF
-    if kind == 'T':
-        tape([(-140, top), (140, top)], 2.7)
+    if kind in 'TX':
+        for side in (-1, 1):
+            tape([(side*140, top), (side*HALF, top), (side*HALF, 190)] if kind == 'X'
+                 else [(0, top), (side*140, top)], 2.7)
         for side in (-1, 1):
             tape([(side*HALF, -50), (side*HALF, inner), (side*140, inner)], 2.7)
     else:
@@ -38,7 +40,7 @@ def mat(kind, dashes):
         for y in range(-46, 92, 18):
             tape([(0, y), (0, y+9)], 1.9)
         for side in (-1, 1):
-            if kind in ('T', 'RIGHT' if side > 0 else 'LEFT'):
+            if kind in ('T', 'X', 'RIGHT' if side > 0 else 'LEFT'):
                 for x in range(20, 130, 18):
                     tape([(side*x, CORNER), (side*(x+9), CORNER)], 1.9)
     return img
@@ -57,7 +59,7 @@ def drive(kind, dashes, x=0., yaw=0., sign=None, seconds=9., sign_at=0.):
     pilot = Guidance(OFFSET)
     rng = np.random.default_rng(3)
     y, yaw, dt, trace = 0., math.radians(yaw), .05, []
-    motion, missed, wide_until = None, 0, -1.
+    motion, missed, wide_until, obeyed = None, 0, -1., False
     for i in range(int(seconds/dt)):
         now = 1+i*dt
         c, s = math.cos(yaw), math.sin(yaw)
@@ -72,10 +74,13 @@ def drive(kind, dashes, x=0., yaw=0., sign=None, seconds=9., sign_at=0.):
         # The same wide-search rule as CameraStreamWorker.
         if missed >= 3 or pilot.lost or now-pilot.align_at < .6:
             wide_until = now+.35
-        path, obs, _ = lane.analyze(bev, now, now < wide_until, pilot.choice)
+        lane.pivoting, lane.approach = pilot.pose is not None, pilot.distance is not None
+        seen = sign if (CORNER-y <= sign_at or not sign_at) and not obeyed else None
+        path, obs, _ = lane.analyze(bev, now, now < wide_until, seen or pilot.choice, motion)
+        obeyed = obeyed or bool(lane.turned)
         missed = 0 if path else missed+1
-        seen = sign if CORNER-y <= sign_at or not sign_at else None
         left, right = pilot.step(path, obs, seen, now, motion, 140)
+        obeyed = obeyed or pilot.consume
         # Loaded straight measurement: 65/70 gives 21 cm/s. Right turn is positive yaw.
         a, b = ((p+5*(p > 0))*.3 if k == 0 else p*.3 for k, p in enumerate((left, right)))
         turn, step = (a-b)/12*dt, (a+b)/2*dt
@@ -100,18 +105,35 @@ class RoadTest(unittest.TestCase):
         self.assertLess(max(abs(t[2]-CORNER) for t in exit_road), 7.)
         self.assertGreater(side*trace[-1][1], 60)
 
-    def test_corner_with_and_without_centre_dashes(self):
-        for dashes in (True, False):
-            for kind, side in (('RIGHT', 1), ('LEFT', -1)):
-                for x, yaw in ((4, 0), (0, -8)):
-                    with self.subTest(dashes=dashes, kind=kind, x=x, yaw=yaw):
-                        self.assert_round_corner(drive(kind, dashes, x, yaw), side)
+    def corners(self, dashes):
+        for kind, side in (('RIGHT', 1), ('LEFT', -1)):
+            for x, yaw in ((4, 0), (0, -8)):
+                with self.subTest(dashes=dashes, kind=kind, x=x, yaw=yaw):
+                    self.assert_round_corner(drive(kind, dashes, x, yaw), side)
+
+    def test_corner_with_centre_dashes(self):
+        self.corners(True)
+
+    def test_corner_without_centre_dashes(self):
+        self.corners(False)
 
     def test_t_junction_follows_sign(self):
         for dashes in (True, False):
             for sign, side in (('RIGHT', 1), ('LEFT', -1)):
                 with self.subTest(dashes=dashes, sign=sign):
                     self.assert_round_corner(drive('T', dashes, sign=sign), side)
+
+    def test_crossroads_follow_sign(self):
+        for sign, side in (('RIGHT', 1), ('LEFT', -1)):
+            with self.subTest(sign=sign):
+                self.assert_round_corner(drive('X', True, sign=sign), side)
+
+    def test_crossroads_straight_on(self):
+        for sign in ('STRAIGHT', None):
+            with self.subTest(sign=sign):
+                trace = drive('X', True, sign=sign)
+                self.assertGreater(trace[-1][2], 145)
+                self.assertLess(max(abs(t[1]) for t in trace), 5.)
 
     def test_t_junction_creeps_until_sign_enters_view(self):
         # The sign becomes readable only 26 cm before the junction centre.
