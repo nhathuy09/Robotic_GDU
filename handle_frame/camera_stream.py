@@ -1,6 +1,7 @@
 """Capture the latest frame, estimate road geometry and dispatch fresh commands."""
 from collections import deque
 import logging
+import subprocess
 import threading
 import time
 
@@ -9,10 +10,20 @@ from .perspective import Perspective
 from .lane import Lane
 from .motion import Motion
 from .sign_detector import SignDetector
+from .sign_gate import SignGate
 from send_control.guidance import Guidance, pursue, NOMINAL_SPEED
 from send_control.pwm import balanced_pair, launch_pair, pulse_command
 from config import (CAM_INDEX, CAP_WIDTH, CAP_HEIGHT, CAM_FPS, CAM_ROTATE_180,
                     PWM_DEFAULT_LIMIT, PWM_SLIDER_MAX, WHEEL_TEST_SEC)
+
+
+def undervoltage():
+    """True while the Pi runs slow because of weak power. False where that is unknown."""
+    try:
+        out = subprocess.run(['vcgencmd', 'get_throttled'], capture_output=True, text=True, timeout=.5)
+        return bool(int(out.stdout.split('=')[1], 16) & 5)
+    except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
+        return False
 
 
 def jpeg(frame):
@@ -42,6 +53,7 @@ class CameraStreamWorker:
         self.ready_frames = 0
         self._latest = None
         self.heartbeat = 0.
+        self._checked, self._advice, self._seen, self._signs = -100., '', None, None
 
     @property
     def following(self):
@@ -59,6 +71,21 @@ class CameraStreamWorker:
             self.trace.clear()
             self.drive_status = 'Đang điều khiển'
             return True
+
+    def advice(self):
+        """What keeps the car from driving well right now, for the page."""
+        now = time.monotonic()
+        if now-self._checked > 3:
+            self._checked = now
+            notes = []
+            if undervoltage():
+                notes.append('Nguồn Pi bị sụt áp: xử lý chậm 3 lần, cần nguồn 5V/3A riêng.')
+            if self.view and self.view is not self._seen:
+                self._seen, self._signs = self.view, self.view.sign_range()
+            if self.view and self._signs is None:
+                notes.append('Camera chúi quá thấp, không thấy biển bên đường: ngẩng lên rồi hiệu chuẩn lại.')
+            self._advice = ' '.join(notes)
+        return self._advice
 
     @property
     def testing(self):
@@ -150,8 +177,8 @@ class CameraStreamWorker:
         view = self.view
         signs = SignDetector()
         if view:
-            lane, motion = Lane(view), Motion(view)
-        previous = 0.
+            lane, motion, gate = Lane(view), Motion(view), SignGate(view)
+        previous = shown_at = 0.
         missed = wide_until = 0
         while self.running:
             if not event.wait(.1):
@@ -168,7 +195,7 @@ class CameraStreamWorker:
             pilot = self.auto
             if view is not self.view:
                 view = self.view
-                lane, motion = Lane(view), Motion(view)
+                lane, motion, gate = Lane(view), Motion(view), SignGate(view)
                 missed = wide_until = 0
             if not view or profile != view.profile:
                 with self.lock:
@@ -183,12 +210,20 @@ class CameraStreamWorker:
                 bev = view.warp(frame)
                 if missed >= 3 or (pilot and (pilot.lost or captured-pilot.align_at < .6)):
                     wide_until = captured + .35
-                path, info, debug = lane.analyze(bev, captured, captured < wide_until,
-                                                  pilot.choice if pilot else signs.locked_sign)
-                missed = 0 if path else missed+1
-                sign = signs.update(frame,dt)
                 flow = motion.measure(bev, captured, pilot.side,
-                                      pilot.pair[0]*pilot.pair[1] < 0) if pilot else None
+                                      pilot.pair[0]*pilot.pair[1] < 0,
+                                      *pilot.expected_turn()) if pilot else None
+                moved = (flow or pilot.expected_motion(dt)) if pilot else None
+                lane.pivoting = pilot is not None and pilot.pose is not None
+                lane.approach = pilot is not None and pilot.distance is not None
+                path, info, debug = lane.analyze(bev, captured, captured < wide_until,
+                                                 gate.active or (pilot and pilot.choice), moved)
+                missed = 0 if path else missed+1
+                if lane.turned:
+                    gate.consume(lane.turned)
+                confirmed = signs.update(frame,dt)
+                sign = gate.update(signs.last_label, signs.last_bbox, confirmed, moved, dt,
+                                   lane.width/2, info['junction'])
                 if not pilot:
                     motion.prev = None
                 output = (0,0)
@@ -197,13 +232,16 @@ class CameraStreamWorker:
                     output = pilot.step(path,info,sign,captured,flow,self.pwm_limit)
                     if pilot.consume:
                         signs.reset_with_cooldown(completed_turn=True)
+                        gate.consume(pilot.turned)
                     target = pilot.aim
                 if target:
                     cv2.circle(debug,lane.pixel(*target),5,(0,0,255),-1)
-                info.update(sign=signs.locked_sign, detected=signs.last_label,
+                info.update(sign=gate.active or gate.pending, obeying=gate.active,
+                            sign_distance=gate.distance, detected=signs.last_label,
                             state=pilot.state if pilot else 'PREVIEW',
                             hz=round(1/max(.001,dt),1), command=output,
-                            target=target,
+                            target=target, turn_in=round(lane.turn_in) if lane.turn_in else None,
+                            turning=lane.arc,
                             choice=pilot.choice if pilot else None,
                             distance=round(pilot.distance,1) if pilot and pilot.distance is not None else None,
                             yaw=round(pilot.yaw,1) if pilot else None,
@@ -233,10 +271,13 @@ class CameraStreamWorker:
                         self.trace.append(dict(info, t=round(captured,3), command=output,
                                                pwm=list(bridge.feedback[2:4])))
                     self.info = info
-                shown = frame.copy()
-                signs.draw_debug(shown)
-                self.latest_frame_jpg = jpeg(shown)
-                self.latest_bev = jpeg(debug)
+                # The page refreshes five times a second. Encoding every frame only delays driving.
+                if captured-shown_at > .18:
+                    shown_at = captured
+                    shown = frame.copy()
+                    signs.draw_debug(shown)
+                    self.latest_frame_jpg = jpeg(shown)
+                    self.latest_bev = jpeg(debug)
             except Exception as exc:
                 logging.exception('Camera processing error')
                 self.error = str(exc)

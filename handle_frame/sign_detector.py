@@ -275,12 +275,10 @@ class SignDetector:
 
         if self.locked_sign is not None:
             self.lock_age = 0.0 if hold else self.lock_age + dt
-            if self.lock_age <= LOCK_TIMEOUT_SEC:
-                self.last_reason = "LOCKED"
-                return self.locked_sign
-            self.vote_buf.clear()
-            self.locked_sign = None
-            self.lock_age = 0.0
+            if self.lock_age > LOCK_TIMEOUT_SEC:
+                self.vote_buf.clear()
+                self.locked_sign = None
+                self.lock_age = 0.0
 
         h, w = frame_bgr.shape[:2]
         self._input_shape=(h,w)
@@ -393,6 +391,11 @@ class SignDetector:
         for cx, cy, cw, ch in map(scaled,self.debug_candidates):
             cv2.rectangle(display_bgr, (cx, cy), (cx + cw, cy + ch), (0, 165, 255), 1)
 
+        if self.locked_sign:
+            # Say on the picture which sign was read, also after it left the view.
+            cv2.rectangle(display_bgr, (0, 0), (250, 30), (83, 117, 82), -1)
+            cv2.putText(display_bgr, f"DA DOC BIEN: {self.locked_sign}", (8, 21),
+                        cv2.FONT_HERSHEY_SIMPLEX, .6, (255, 255, 255), 2)
         if self.last_bbox is not None and self.last_label is not None:
             bx, by, bw, bh = scaled(self.last_bbox)
             cv2.rectangle(display_bgr, (bx, by), (bx + bw, by + bh), (83, 117, 82), 2)
