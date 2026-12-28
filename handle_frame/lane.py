@@ -1,6 +1,6 @@
 """Local road geometry. Coordinates are (right, forward) in cm from the axle."""
 from dataclasses import dataclass, replace
-from .corridor import bends_of, border_tape, extend_arc, find, heading_of, road_surface, shift, crosses, side_road, way_out, turn_off, Corridor, Memory, STEP, WIDTHS
+from .corridor import beside, bends_of, border_tape, extend_arc, find, heading_of, road_surface, shift, crosses, side_road, way_out, turn_off, Corridor, Memory, STEP, WIDTHS
 from .curves import Curve, stripe_curve, dash_curve
 import math
 
@@ -458,7 +458,11 @@ class Lane:
         if road is None and turning and not self.arc:
             # The old plan fits no border any more. Trust a road that is plainly in view.
             ahead = find(self.memory, self.width, side, None, True, self.measured)
-            if (ahead and ahead.hits >= 12 and not ahead.blocked
+            # Halfway round a bend that road has to begin beside the plan: another one
+            # often runs straight on there.
+            beside_plan = (side*self.bent < .3 or
+                           np.hypot(*(self.plan-ahead.points[0]).T).min() < .15*self.width) if ahead else False
+            if (ahead and ahead.hits >= 12 and not ahead.blocked and beside_plan
                     and abs(heading_of(ahead.points[:5])) < .7):
                 road, turning = ahead, False
         if turning and road is None and not self.arc and self.unseen > 6:
@@ -496,20 +500,20 @@ class Lane:
                     road.points = extend_arc(self.plan, side, .7)
                     road.angle = math.degrees(.7)
                 return self.as_track(road, now, side, fresh=False)
-        if (side and not self.arc and not self.pivoting and not self.approach and self.measured and prior is not None and abs(self.bent) < .3
-                and (road is None or (-20 if road.both >= 8 else -60) < side*road.angle < 20)):
+        search = (side and not self.arc and not self.pivoting and not self.approach
+                  and self.measured and prior is not None and abs(self.bent) < .3)
+
+        def no_bend(road):
+            return road is None or (-20 if road.both >= 8 else -60) < side*road.angle < 20
+        if search and no_bend(road):
+            true = beside(self.memory, prior[:2], prior[2], self.width, side)
+            if true and (abs(true[0]-prior[0]) > 1.5 or abs(true[2]-prior[2]) > .04):
+                # The plan has drifted off the middle: walk again from where the road is.
+                again = find(self.memory, self.width, side, true, not turning, self.measured)
+                if again and not again.cut and not again.blocked:
+                    road, prior = again, true
+        if search and no_bend(road):
             # Nothing bends the way of the sign: look for the side road it means.
-            if road and road.both >= 8:
-                # Both borders show further on: their centre tells where the road lies,
-                # better than a plan that held on beside a border out of sight.
-                far = road.points[4-road.both:]
-                slope, x = np.polyfit(far[:, 1], far[:, 0], 1) if np.ptp(far[:, 1]) > 6 else (9., 0.)
-                line = np.column_stack((slope*road.points[:, 1]+x, road.points[:, 1]))
-                if (abs(math.atan(slope)-prior[2]) < .3 and abs(line[0, 0]-prior[0]) < .3*self.width
-                        and np.abs(line[:, 0]-road.points[:, 0])[4-road.both:].max() < 1.
-                        and not crosses(self.memory, line)):
-                    road.points = line
-                    prior = float(line[0, 0]), float(line[0, 1]), math.atan(slope)
             middle = side_road(self.memory, prior[:2], prior[2], self.width, side)
             if middle is not None:
                 line, begin = turn_off(prior[:2], prior[2], middle, self.width, side)

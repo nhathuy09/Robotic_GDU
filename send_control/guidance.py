@@ -156,7 +156,7 @@ class Guidance:
 
     def restart(self, pair, limit):
         """Kick a wheel that has been standing still while the car was driving."""
-        now = self.previous or 0.
+        now, raised = self.previous or 0., [0, 0]
         for k, power in enumerate(pair):
             if abs(power) < WHEEL_MIN_PWM-5:
                 if self.idle[k] is None:
@@ -170,6 +170,10 @@ class Guidance:
             self.idle[k] = None
             if now < self.kick[k]:
                 pair[k] = int(math.copysign(max(abs(power), min(limit, WHEEL_RESTART_PWM)), power))
+                raised[k] = pair[k]-power
+        # A kick on one wheel alone swings the car round: the other one takes half of it.
+        if raised[0]*raised[1] == 0 and pair[0]*pair[1] > 0:
+            pair = [int(clamp(power+other/2, limit)) for power, other in zip(pair, raised[::-1])]
         return tuple(pair)
 
     def pivot(self, phase, now, limit, fine):

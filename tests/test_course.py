@@ -17,6 +17,7 @@ class CourseTest(unittest.TestCase):
     def test_weak_wheels_past_a_missing_border(self):
         # Wheels stall below PWM 45 and need 95 to start; 45 cm of border is missing.
         self.leg('N45', friction=(45, 95))
+        self.leg('N45', friction=(45, 95), dashes=False)
 
     def test_two_signs_in_a_row_without_dashes(self):
         self.leg('N6L', dashes=False)

@@ -287,6 +287,32 @@ def heading_of(points):
     return math.atan2(delta[0], delta[1])
 
 
+def beside(memory, start, heading, width, side, reach=70.):
+    """Start and heading of the centreline along the straight border opposite `side`.
+
+    A plan held while the border on `side` was missing may lean or lie off the
+    middle; the other border shows where the road is. None if it is not straight.
+    """
+    walker, half = Walker(memory), width/2
+    dx, ds = math.sin(heading), math.cos(heading)
+    across = []
+    for i in range(int(reach/STEP)):
+        edge = walker.border(start[0]+dx*i*STEP, start[1]+ds*i*STEP, -side*ds, side*dx, half)
+        if edge is not None and not math.isnan(edge):
+            across.append((i*STEP, edge-half))
+    # Leave out the far end while a bend begins there.
+    while len(across) >= 10:
+        along, off = np.array(across).T
+        slope, first = np.polyfit(along, off, 1)
+        if np.abs(slope*along+first-off).max() < .6:
+            if abs(slope) > .25 or abs(first) > .3*width:
+                return None
+            return (float(start[0]-side*ds*first), float(start[1]+side*dx*first),
+                    float(heading-side*math.atan(slope)))
+        across = across[:-3]
+    return None
+
+
 def side_road(memory, start, heading, width, side, reach=70.):
     """Distance from `start` to the middle of an opening in this border, or None.
 
