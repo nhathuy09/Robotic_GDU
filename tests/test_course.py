@@ -7,7 +7,7 @@ from handle_frame.perspective import Perspective
 
 class CourseTest(unittest.TestCase):
     def leg(self, *args, **options):
-        reached, worst, trace = course.drive(*args, dt=.1, **options)
+        reached, worst, trace = course.drive(*args, **{'dt': .1, **options})
         self.assertTrue(reached, course.brief(trace)[-400:])
         self.assertLess(worst, 10)
 
@@ -18,6 +18,7 @@ class CourseTest(unittest.TestCase):
         # Wheels stall below PWM 45 and need 95 to start; 45 cm of border is missing.
         self.leg('N45', friction=(45, 95))
         self.leg('N45', friction=(45, 95), dashes=False)
+        self.leg('N45', friction=(45, 95), dashes=False, dt=.05)     # nearer the camera's rate
 
     def test_two_signs_in_a_row_without_dashes(self):
         self.leg('N6L', dashes=False)

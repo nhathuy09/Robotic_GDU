@@ -451,23 +451,31 @@ class Lane:
         else:
             road = find(self.memory, self.width, side, prior, not turning, self.measured,
                         choice == 'STRAIGHT', bends_of(self.plan) if turning and self.arc else None)
+            if road and self.measured and moved is not None and (
+                    prior is None and self.beyond(road)
+                    or road.both >= 4 and abs(road.width-self.width) > .1*self.width):
+                # Not the road the car is on: it lies elsewhere or its width jumped.
+                road = None
         if (not side and prior is not None and self.measured and choice is None
                 and road is not None and road.blocked):
             # No sign, and a line closes the way ahead: take the only road left.
             road = way_out(self.memory, prior, self.width, self.last_side) or road
+
+        def beside_plan(road):
+            # Halfway round a bend a new road has to begin beside the plan or right
+            # before the car: another one often runs straight on there.
+            return (side*self.bent < .3 or abs(road.points[0, 0]) < .15*self.width or
+                    np.hypot(*(self.plan-road.points[0]).T).min() < .15*self.width)
+
         if road is None and turning and not self.arc:
             # The old plan fits no border any more. Trust a road that is plainly in view.
             ahead = find(self.memory, self.width, side, None, True, self.measured)
-            # Halfway round a bend that road has to begin beside the plan: another one
-            # often runs straight on there.
-            beside_plan = (side*self.bent < .3 or
-                           np.hypot(*(self.plan-ahead.points[0]).T).min() < .15*self.width) if ahead else False
-            if (ahead and ahead.hits >= 12 and not ahead.blocked and beside_plan
-                    and abs(heading_of(ahead.points[:5])) < .7):
-                road, turning = ahead, False
-        if turning and road is None and not self.arc and self.unseen > 6:
-            # The planned bend leads nowhere: look for the road afresh.
-            road = find(self.memory, self.width, side, None, True, self.measured)
+            if ahead and beside_plan(ahead) and not self.beyond(ahead):
+                if (ahead.hits >= 12 and not ahead.blocked
+                        and abs(heading_of(ahead.points[:5])) < .7):
+                    road, turning = ahead, False
+                elif self.unseen > 6 and ahead.hits >= 8 and not ahead.blocked:
+                    road = ahead    # the planned bend leads nowhere
         if self.arc and moved:
             self.arc_turn += side*math.radians(moved[1])
         if moved:
@@ -490,8 +498,10 @@ class Lane:
             bend = side*(heading_of(self.plan[-4:])-heading_of(self.plan[:4]))
             got = side*(heading_of(road.points[-4:])-heading_of(self.plan[:4])) if road else -9.
             other = bend > .3 and got < bend-.3
-            if road and not self.arc and crosses(self.memory, self.plan):
+            if road and road.hits >= 8 and not self.arc and crosses(self.memory, self.plan):
                 other = False   # that plan cannot be right
+            if road and road.cut and road.hits < 8 and bend > .3 and side*self.bent < .3:
+                other = True    # a scrap of border round the inner corner
             if road is None or (other and (self.arc or road.both < 6)) or (
                     self.arc and (road.cut or road.hits < 8 or self.arc_turn+bend < 1.2)):
                 road = Corridor(self.plan, side*math.degrees(bend), 0, 6, self.width, True, False)
@@ -563,6 +573,12 @@ class Lane:
             road.points = extend_arc(road.points, side, max(.5, until))
             road.angle = math.degrees(heading_of(road.points[-4:])-heading_of(road.points[:4]))
         return self.as_track(road, now, side)
+
+    def beyond(self, road):
+        """The car cannot stand on this road: it runs past outside its borders."""
+        x, s = road.points[0]
+        heading = heading_of(road.points[:4])
+        return abs(x*math.cos(heading)-s*math.sin(heading)) > .45*self.width
 
     def as_track(self, road, now, side, fresh=True):
         points = road.points

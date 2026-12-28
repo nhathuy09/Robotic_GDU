@@ -323,9 +323,14 @@ def side_road(memory, start, heading, width, side, reach=70.):
     """
     walker, half = Walker(memory), width/2
     dx, ds = math.sin(heading), math.cos(heading)
-    run, middle, doubtful = 0, None, 0
+    run, middle, doubtful, inside = 0, None, 0, 0
     for i in range(int(reach/STEP)):
         x, s = start[0]+dx*i*STEP, start[1]+ds*i*STEP
+        # A border running along the middle: the planned line leans, so nothing can be
+        # said about its sides. A line that closes the road is only a step or two long.
+        inside += any(walker.cell(x+ds*a, s-dx*a) == 1 for a in np.arange(-.3*width, .3*width, 1.3))
+        if inside >= 6:
+            return None
         if walker.cell(x, s) == 1 and walker.cell(x+3*ds, s-3*dx) == 1 and walker.cell(x-3*ds, s+3*dx) == 1:
             break       # a line closes the road
         if run or middle is not None:
@@ -336,6 +341,8 @@ def side_road(memory, start, heading, width, side, reach=70.):
                 return None
         # Only where the border should be: the narrow view shows no more than that.
         edge = walker.border(x, s, side*ds, -side*dx, half, .2*half+2)
+        if doubtful and edge is not None and math.isnan(edge):
+            return None     # that tape is cut off by the view: a few cm more will tell
         if edge is None:
             run += 1
             if run == 6:
@@ -345,8 +352,8 @@ def side_road(memory, start, heading, width, side, reach=70.):
                 # The far corner of a side road has an arm leading away from here.
                 # Without one the border is only missing for a while.
                 away = [walker.cell(x+side*ds*(edge+a)+dx*b, s-side*dx*(edge+a)+ds*b)
-                        for a in (4., 5.5, 7., 8.5) for b in np.arange(-8., 14., 1.)]
-                if away.count(1) == 0 and away.count(0) > .7*len(away):
+                        for a in (5.5, 7., 8.5, 10.) for b in np.arange(-8., 14., 1.)]
+                if away.count(1) < 6 and away.count(0) > .5*len(away):
                     return None
                 return min(middle, max(middle-half, i*STEP-half))
             run = 0
